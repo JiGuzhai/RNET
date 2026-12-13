@@ -110,9 +110,18 @@ def _skills_block(db: Any, agent_key: str) -> str:
 
 
 def _resolve_system(db: Any, agent_key: str) -> list[str]:
-    """取这个 agent 的系统提示词（DB 模板 + 技能段）。"""
+    """取这个 agent 的系统提示词（DB 模板 + 技能段 + 调度摘要）。"""
     prompt = _agent_prompt(db, agent_key)
     block = _skills_block(db, agent_key)
+    if str(agent_key or "") == "earer":
+        try:
+            from .scheduling import earer_block
+
+            line = earer_block(db)
+            if line:
+                prompt = (prompt + "\n\n" + line) if prompt else line
+        except Exception:  # noqa: BLE001
+            pass
     if not prompt and not block:
         return []
     return [prompt + block]

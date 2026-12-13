@@ -675,17 +675,10 @@ class Engine:
                 runtime.notify.set()
 
     def _worker_count(self) -> int:
-        """并发 worker 数。"""
-        try:
-            raw, ok = self.manager.pg.get_setting("workers")
-        except Exception:  # noqa: BLE001
-            raw, ok = "", False
-        if ok and str(raw).strip():
-            try:
-                return max(1, int(str(raw).strip()))
-            except ValueError:
-                pass
-        return 3
+        """并发 worker 数：统一走 scheduling.worker_concurrency。"""
+        from .scheduling import worker_concurrency
+
+        return worker_concurrency(getattr(self.manager, "pg", None))
 
     # ------------------------------------------------------------ 内部工具
 
@@ -1867,6 +1860,25 @@ def _workdir_for(task: Any, data_dir: str) -> str:
 PLANNER_MAX_TURNS = 8
 
 
+def _planner_scheduling_block(self: Engine, task: Any) -> str:
+    """planner 每轮追加的【调度】块（rnet / norma_python 共用）。"""
+    try:
+        from .agent_loop import Budget
+        from .scheduling import scheduling_block
+
+        budget = None
+        runtimes = getattr(self, "_runtimes", None)
+        if isinstance(runtimes, dict):
+            loop = getattr(runtimes.get(str(getattr(task, "id", ""))), "agent_loop", None)
+            budget = getattr(loop, "budget", None)
+        if budget is None:
+            budget = Budget.for_task(self, task)
+        return scheduling_block(_db_of(self), task, budget)
+    except Exception as exc:  # noqa: BLE001 - 调度摘要失败不影响规划
+        log.debug("[planner] 调度摘要失败: %s", exc)
+        return ""
+
+
 def _planner_system_prompt(self: Engine, task: Any, goal: str, workdir: str) -> str:
     """渲染 planner 的系统提示。
 
@@ -1902,6 +1914,10 @@ def _planner_system_prompt(self: Engine, task: Any, goal: str, workdir: str) -> 
                 prompt += "\n\n" + block
         except Exception:  # noqa: BLE001
             pass
+        # 段 [G]：调度状态（并发/队列/预算/剩余）
+        scheduling = _planner_scheduling_block(self, task)
+        if scheduling:
+            prompt += "\n\n" + scheduling
         return prompt
     except Exception as exc:  # noqa: BLE001 - 模板异常不能阻断规划
         log.warning("[planner] 渲染 ARTEX planner 系统提示失败,回落内置提示: %s", exc)
@@ -1909,9 +1925,13 @@ def _planner_system_prompt(self: Engine, task: Any, goal: str, workdir: str) -> 
             from ..agent.worker_render import weapon_block
 
             block = weapon_block([], db=_db_of(self))
-            return PLANNER_SYSTEM + (("\n\n" + block) if block else "")
+            prompt = PLANNER_SYSTEM + (("\n\n" + block) if block else "")
         except Exception:  # noqa: BLE001
-            return PLANNER_SYSTEM
+            prompt = PLANNER_SYSTEM
+        scheduling = _planner_scheduling_block(self, task)
+        if scheduling:
+            prompt += "\n\n" + scheduling
+        return prompt
 
 
 def _planner_toolset(self: Engine, task: Any, store: Any) -> tuple[list[Any], Any]:

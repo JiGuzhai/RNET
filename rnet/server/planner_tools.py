@@ -311,7 +311,7 @@ def _add_one_intent(store: Any, item: dict[str, Any]) -> int:
     return intent_id
 
 
-def _add_intent(store: Any, state: PlannerToolState):
+def _add_intent(store: Any, state: PlannerToolState, engine: Any = None, task: Any = None):
     """``add_intent``:单条 / 批量(``intents`` 数组)写入探索方向。"""
 
     def run(payload: dict[str, Any], workdir: str) -> ToolResult:  # noqa: ARG001
@@ -329,6 +329,21 @@ def _add_intent(store: Any, state: PlannerToolState):
                     "role": payload.get("role"),
                 }
             ]
+        # 队列上限：只控制入口，不改取任务逻辑。批量按「批量后总数」判断。
+        try:
+            db = getattr(getattr(engine, "manager", None), "pg", None)
+            if db is not None:
+                from .scheduling import pending_open_intents, queue_max
+
+                limit = queue_max(db)
+                current = pending_open_intents(db, getattr(task, "id", 0))
+                if current + len(batch_items) > limit:
+                    return ToolResult.fail(
+                        "意图队列已满（%d/%d，跑完的会释放），等 worker 消化后再派；"
+                        "或调大 set workers.queue_max" % (current, limit)
+                    )
+        except Exception:  # noqa: BLE001 - 限额查询失败不阻断派单
+            pass
         ids: list[int] = []
         errors: dict[str, str] = {}
         for index, item in enumerate(batch_items):
@@ -617,7 +632,7 @@ def planner_tools(
                     },
                 },
             },
-            fn=_add_intent(store, state),
+            fn=_add_intent(store, state, engine, task),
         ),
         CustomTool(
             name="prove_goal",

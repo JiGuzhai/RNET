@@ -170,7 +170,9 @@ class AgentLoop:
         self.cancel_scope = CancelScope(runtime)
         self.reminder = ReminderWorker(engine, task, self.store)
         db = getattr(getattr(engine, "manager", None), "pg", None)
-        self.concurrency = _setting_int(db, "workers.concurrency", DEFAULT_CONCURRENCY)
+        from .scheduling import worker_concurrency
+
+        self.concurrency = worker_concurrency(db)
         self._executor = ThreadPoolExecutor(
             max_workers=self.concurrency,
             thread_name_prefix="rnet-worker-%s" % self.task_id,

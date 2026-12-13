@@ -444,6 +444,10 @@ SETTING_KEYS = (
     "task_concurrency_enabled",
     "task_concurrency_limit",
     "workers",
+    "workers.concurrency",
+    "workers.queue_max",
+    "budget.agent_turns",
+    "budget.worker_turns",
     "tui_line_editor",
 )
 
