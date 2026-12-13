@@ -844,7 +844,7 @@ class Session:
         self.status = "creating task ..."
 
         def _create():
-            return self.rt.new_task(goal, description, options=options)
+            return self.rt.new_task(goal, description, options=options, notify=False)
 
         try:
             if self.busy_fn is not None:
@@ -855,6 +855,13 @@ class Session:
             self.status = "建任务失败"
             return "建任务失败: %s: %s" % (type(exc).__name__, str(exc)[:180])
         task_id = int(getattr(task, "id", 0) or 0)
+        if not bool(getattr(task, "launch_ok", True)):
+            from core.runtime import launch_failure_text
+
+            reason = str(getattr(task, "launch_reason", "") or "")
+            self.status = "task t%d created (not started)" % task_id
+            self._task_states = {t["id"]: t["status"] for t in read.tasks(self.db)}
+            return launch_failure_text(task, reason)
         self.task_id = task_id
         self.view = "watch"
         self.arg = []
@@ -2060,9 +2067,12 @@ def main(argv: list[str] | None = None) -> int:
     except Exception:  # noqa: BLE001
         interactive = False
     plain = "--plain" in args or not interactive
-    from core.runtime import Runtime, StartupError
+    from core.runtime import Runtime, StartupError, health_lines
     from core.screen import Startup
 
+    hint = health_lines(env=True)
+    if hint:
+        print(hint, file=sys.stderr)
     starter = Startup(tty=(termlib.supports_color() and not plain))
     rt = Runtime(
         with_proxy=True,
@@ -2074,9 +2084,18 @@ def main(argv: list[str] | None = None) -> int:
         rt.__enter__()
     except StartupError as exc:
         # 启动失败：丢掉已缓冲的步骤，只留一行错误。
-        starter.abort(str(exc))
+        text = str(exc)
+        if "postgres" in text.lower() or "连接" in text or "ping" in text.lower():
+            print(
+                "[!] PostgreSQL 未连接：检查 database.dsn，或运行 python first_setup.py",
+                file=sys.stderr,
+            )
+        starter.abort(text)
         return 1
     starter.done()
+    hint = health_lines(rt, env=False)
+    if hint:
+        print(hint, file=sys.stderr)
     session = Session(rt, plain=plain)
     session._task_states = {t["id"]: t["status"] for t in read.tasks(rt.db)}
     try:

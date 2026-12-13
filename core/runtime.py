@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 import time
 from typing import Any, Iterator
 
@@ -29,6 +30,123 @@ _LOCAL_HOSTS = frozenset({"", "127.0.0.1", "localhost", "::1"})
 
 #: 项目根下的配置文件（first_setup.py 写入这里）。
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config.json")
+
+
+def launch_failure_text(task: Any, reason: str) -> str:
+    """启动失败的统一提示（含下一步命令）。"""
+    try:
+        tid = int(getattr(task, "id", 0) or 0)
+    except (TypeError, ValueError):
+        tid = 0
+    reason = str(reason or "")
+    if reason == "no_scope":
+        return (
+            "任务 t%d 已创建但未设置范围。\n"
+            "  scope add t%d root_domain <域名>\n"
+            "  resume t%d"
+        ) % (tid, tid, tid)
+    if reason == "no_llm":
+        return (
+            "任务 t%d 已创建但未启动：未配置 LLM。\n"
+            "  python first_setup.py  或  python pytex.py llm add\n"
+            "  然后 resume t%d"
+        ) % (tid, tid)
+    if reason == "kernel_unavailable":
+        return (
+            "任务 t%d 已创建但未启动：内核后端不可用。\n"
+            "  python pytex.py kernel list   # 切换可用后端后 resume t%d"
+        ) % (tid, tid)
+    if reason == "admission":
+        return (
+            "任务 t%d 已创建，但已达并发上限/前方有排队任务，暂未启动。\n"
+            "  稍后用 resume t%d 继续"
+        ) % (tid, tid)
+    if reason == "store_missing":
+        return "任务 t%d 已创建但探索存储缺失，未启动；运行 pytex.py doctor 检查库结构" % tid
+    return "任务 t%d 已创建但未启动（%s）" % (tid, reason or "-")
+
+
+def _weapon_state(item: Any) -> str:
+    if isinstance(item, dict):
+        return str(item.get("state") or ("installed" if item.get("installed") else "missing"))
+    return str(getattr(item, "state", "") or "missing")
+
+
+def startup_issues(rt: Any = None, *, env: bool = True) -> list[str]:
+    """首次运行体检：只返回缺项，全通过返回空列表。
+
+    ``env=True`` 时检查项目 venv 与 config.json；``rt`` 非空时再检查
+    PostgreSQL / schema / LLM / 武器。
+    """
+    issues: list[str] = []
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if env:
+        venv = os.path.realpath(os.path.join(root, ".venv"))
+        exe = os.path.realpath(sys.executable)
+        if not exe.startswith(venv + os.sep):
+            issues.append("项目 venv 不存在：python -m venv .venv 后 pip install -r requirements.txt")
+        if not os.path.exists(CONFIG_PATH):
+            issues.append("缺少 config.json：cp config.example.json config.json 并填 database.dsn")
+    if rt is None:
+        return issues
+
+    db = getattr(rt, "db", None)
+    try:
+        db.fetch_val("SELECT 1")
+    except Exception as exc:  # noqa: BLE001
+        issues.append("PostgreSQL 未连接：检查 database.dsn，或运行 python first_setup.py")
+        log.debug("health: pg check failed: %s", exc)
+        return issues
+
+    try:
+        report = schema_report(db)
+        if "missing tables: -" not in report or "missing columns: -" not in report:
+            issues.append("库结构不完整：运行 pytex.py doctor 查看，或 python first_setup.py")
+    except Exception as exc:  # noqa: BLE001
+        issues.append("库结构不完整：运行 pytex.py doctor 查看，或 python first_setup.py")
+        log.debug("health: schema check failed: %s", exc)
+
+    profile = None
+    try:
+        profile = db.active_profile()
+    except Exception as exc:  # noqa: BLE001
+        log.debug("health: active_profile failed: %s", exc)
+    api_key = getattr(profile, "api_key", "") if profile is not None else ""
+    if not api_key:
+        issues.append("未配置 LLM：运行 python first_setup.py 或 pytex.py llm add")
+
+    try:
+        weapons = list(db.list_weapons() or [])
+        states = [_weapon_state(item) for item in weapons]
+        if not any(state in ("installed", "verified", "disabled") for state in states):
+            issues.append("武器未安装：python weap/install.py（可选，不装则只有 Bash/curl）")
+    except Exception as exc:  # noqa: BLE001
+        log.debug("health: weapons check failed: %s", exc)
+    return issues
+
+
+def health_lines(rt: Any = None, *, env: bool = True, limit: int = 4) -> str:
+    """体检输出：最多 ``limit`` 条缺项 + 一行「下一步」；全通过返回空串。"""
+    issues = startup_issues(rt, env=env)
+    if not issues:
+        return ""
+    next_steps = []
+    for issue in issues:
+        if "venv" in issue:
+            next_steps.append("python -m venv .venv && pip install -r requirements.txt")
+        elif "config.json" in issue:
+            next_steps.append("cp config.example.json config.json（Windows: copy）")
+        elif "PostgreSQL" in issue:
+            next_steps.append("python first_setup.py")
+        elif "库结构" in issue:
+            next_steps.append("python first_setup.py")
+        elif "LLM" in issue:
+            next_steps.append("python first_setup.py")
+        elif "武器" in issue:
+            next_steps.append("python weap/install.py（可选）")
+    lines = ["[!] " + issue for issue in issues[:limit]]
+    lines.append("下一步：" + (next_steps[0] if next_steps else "运行 python pytex.py doctor"))
+    return "\n".join(lines)
 
 
 def _weapons_step_detail(db: Any = None) -> str:
@@ -326,17 +444,15 @@ def open_database(
     on_step: Any = None,
     on_notice: Any = None,
 ) -> tuple[Any, str]:
-    """连数据库；连不上就找端口/拉起本机实例。
+    """连数据库；只有「代管实例 host:port 与 DSN 完全一致」时才允许自启/建库。
 
-    规则：
+    规则（发布前收紧，避免 DSN 写错端口时静默连到另一个实例）：
 
-    - 配置的端口活着 → 直接用；
-    - **本机**且端口没开 → 找到本地 PG 就拉起，拉不起就扫一个可用端口
-      （PostgreSQL 常因端口被系统保留段占用而换端口，例如 Hyper-V 占了
-      55414-56013，写死端口迟早撞墙）；
-    - **远端主机**不做本地端口扫描 / 不自启本地 PG（扫本机没意义，还会白等几十秒）；
-    - 连之前先 ``ensure_database`` 建目标库（对应 Go 的 ``ensureDatabase``），
-      这样指向一个新库名时第一次就能跑，而不是空等 25 秒再报错；
+    - config.json 有 ``postgres`` 段（bin+data_dir）→ 代管模式；
+    - 代管模式下，DSN host 必须是本机且 port == ``postgres.port``，才允许
+      auto_start 与 ``ensure_database``；端口不一致直接报错，不切换、不建库；
+    - DSN 指向非本机 host → 完全按外部连接处理，不代管；
+    - 没有 ``postgres`` 段 → 完全外部连接，只连接、不自动拉起、不建库；
     - 失败抛 :class:`StartupError`，入口打印一行即可，不抛栈。
     """
     parts = config.parse_dsn(conninfo)
@@ -344,37 +460,40 @@ def open_database(
     current = int(parts.get("port", "5432") or 5432)
     is_local = host in _LOCAL_HOSTS
 
+    # 代管模式只看 config.json 的 postgres 段；不再做“项目附近自动发现”。
+    managed = config.load_local_postgres() if auto_start else {}
+    managed_port = int(managed.get("port") or 5432) if managed else 0
+    managed_ok = bool(managed) and is_local and current == managed_port
+    if managed and is_local and current != managed_port:
+        raise StartupError(
+            "database.dsn 指向 %s:%d，但本机代管 PostgreSQL 在 %d；"
+            "请修正 config.json 的 database.dsn，或清空 postgres 段改为外部连接"
+            % (host, current, managed_port)
+        )
+
     # 先用 TCP 探测（0.35s 一次）筛掉死端口。直接连库不行：端口被系统保留段
     # 占用时 Windows 是丢包不回应，psycopg 会一直等到默认超时，看起来像卡死。
     candidates = [current]
     started_here = False
     initial_open = config.port_open(host, current)
     if not initial_open:
-        if not is_local:
+        if managed_ok:
+            # 只有代管实例允许拉起；端口不一致在函数开头已经报错。
+            started, note = _start_local_postgres(managed, host)
+            if not started:
+                raise StartupError(
+                    "数据库连不上：%s:%d（本机代管 PostgreSQL 启动失败；"
+                    "检查 config.json 的 postgres.bin/data_dir，或清空 postgres 段改为外部连接）"
+                    % (host, current)
+                )
+            _emit(on_notice, note)
+            started_here = True
+            if started != current:
+                parts = dict(parts, port=str(started))
+                candidates = [started]
+        else:
             if on_step:
                 on_step("postgres", "%s:%s unreachable" % (host, current), ok=False)
-        else:
-            found = 0
-            # 知道本地 PG 在哪就直接起，别去扫一圈端口（每个死端口要等一次超时）
-            info = config.discover_postgres() if auto_start else {}
-            if info:
-                started, note = _start_local_postgres(info, host)
-                if started:
-                    _emit(on_notice, note)
-                    found = started
-                    started_here = True
-                    if started != current:
-                        parts = dict(parts, port=str(started))
-            if not found:
-                found = config.find_pg_port(host)
-            if found:
-                candidates = [found]
-            else:
-                raise StartupError(
-                    "数据库连不上：" + host + ":" + str(current)
-                    + "（本机没有可用的 PostgreSQL 端口，也没找到可启动的实例）。"
-                    "请先启动 PostgreSQL，或跑 python first_setup.py 指定连接"
-                )
 
     # initial_open 是「启动前」的快照：本机实例刚被拉起来时它还是 False，
     # 这里必须重新探一次，否则会跳过 ensure_database 建库、白白多等一轮超时。
@@ -397,9 +516,8 @@ def open_database(
         if not port_open_now and not started_here:
             last_error = "端口 %s:%s 不可达" % (host, port)
             continue
-        # 目标库不存在就先建（Go 的 ensureDatabase 同语义）。建不了（权限等）
-        # 就交给随后的连接去暴露真正原因。
-        if port_open_now:
+        # 只有代管实例且端口一致才允许自动建库；外部连接绝不 CREATE DATABASE。
+        if port_open_now and managed_ok:
             try:
                 from rnet.db.db import ensure_database
 
@@ -666,12 +784,14 @@ class Runtime:
         description: str = "",
         *,
         options: Any = None,
+        notify: bool = True,
         **extra: Any,
     ) -> Any:
-        """建任务并返回内存 ``Task``（未启动引擎）。
+        """建任务并返回内存 ``Task``（未启动引擎/未就绪时保留任务）。
 
         ``options`` 传 ``rnet.db.tasks.TaskCreateOptions``（表单路径）；
         旧路径仍可直接给 ``llm_profile_id``/``timeout_seconds`` 等关键字。
+        ``notify=False`` 时不打印失败原因（调用方自己展示，如 pytex/console）。
         """
         desc = description or goal
         from rnet.server.engine import launch_task
@@ -685,7 +805,14 @@ class Runtime:
         runtime_task, _ok = self.manager.task(str(task.id))
         if runtime_task is None:
             raise RuntimeError("任务创建后无法从注册表读回: " + str(task.id))
-        launch_task(self.engine, runtime_task)
+        ok, reason = launch_task(self.engine, runtime_task)
+        try:
+            setattr(runtime_task, "launch_ok", bool(ok))
+            setattr(runtime_task, "launch_reason", str(reason or ""))
+        except Exception:  # noqa: BLE001 - 运行时 Task 可能不可写
+            pass
+        if not ok and notify:
+            print(launch_failure_text(runtime_task, reason), file=sys.stderr)
         return runtime_task
 
     def store(self, task: Any) -> Any:

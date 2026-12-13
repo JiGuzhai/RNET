@@ -12,14 +12,46 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install dependencies (skip Windows-only packages)
+      - name: Install dependencies
         run: |
-          grep -vE '^(pyreadline3|pywinpty)==' requirements.txt > /tmp/req.txt
           python -m pip install --upgrade pip
-          pip install -r /tmp/req.txt
+          pip install -r requirements.txt
       - name: Compile
         run: python -m compileall -q rnet core
       - name: Import packages
         run: python -c "import rnet, core"
       - name: CLI help
         run: python pytex.py --help
+
+  # 数据库集成（可选，默认关闭）。
+  # 需要真实 PostgreSQL 才能验证 schema/迁移（doctor 的 56 表）：
+  # runner 上初始化实例耗时且受镜像版本影响，容易变成红叉噪音，所以先注释。
+  # 启用：把 `if: false` 改成 `if: true`（或删除该行）。
+  doctor:
+    if: false
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: rnet
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      RNET_PG_DSN: postgres://postgres:postgres@127.0.0.1:5432/rnet
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: doctor
+        run: python pytex.py doctor

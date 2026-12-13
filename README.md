@@ -16,43 +16,148 @@
 
 ## 安装
 
-要求：Python 3.12、Git；PostgreSQL 15+（可选，见下）。
+### 依赖（全部必须）
+
+| 组件 | 版本 | 说明 |
+| --- | --- | --- |
+| Python | 3.12+ | 运行环境；后续命令统一用 `.venv\Scripts\python.exe`（Windows）或 `.venv/bin/python`（Linux/macOS） |
+| Git | 任意较新版本 | `git clone` |
+| PostgreSQL | **15+** | 任务、记忆、报告全部落库；**没有数据库无法启动** |
+
+> Python 版本低于 3.12、或 PostgreSQL 版本低于 15，安装步骤会失败。
+
+### 1. 克隆仓库
 
 ```powershell
 git clone <your-fork-url> rnet
 cd rnet
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1          # Windows
-pip install -r requirements.txt
-copy config.example.json config.json  # 然后按需修改 database.dsn
 ```
 
-`config.json` 不入库。最小配置只需：
+### 2. 建虚拟环境并安装依赖
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+```
+
+Linux/macOS：
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+`requirements.txt` 里 Windows 专属包（`pywinpty` / `pyreadline3`）带环境标记
+`; sys_platform == "win32"`，Linux/macOS 会自动跳过。
+
+### 3. 配置数据库（二选一）
+
+```powershell
+copy config.example.json config.json     # Linux/macOS: cp
+```
+
+**方式 A：连接已有的 PostgreSQL 实例**（最常见）。填 `database.dsn`，密码示例：
 
 ```json
-{ "database": { "dsn": "postgres://postgres@127.0.0.1:5432/rnet" } }
+{
+  "database": {
+    "dsn": "postgres://postgres:你的密码@127.0.0.1:5432/rnet"
+  }
+}
 ```
 
-**PostgreSQL**：可以指向已有服务器；如果本机装了 PostgreSQL 运行时，把 `postgres.bin` / `postgres.data_dir` 填进 `config.json`，rnet 会在需要时自动拉起并建库。`pytex.py doctor` 会报告 schema 状态（56 张表与迁移）。
+> 示例文件里的 `postgres://postgres@127.0.0.1:5432/rnet` **不带密码**，只适用于
+> `pg_hba.conf` 配了 `trust`（本地免密）的库。共享实例或生产库必须写密码。
 
-## 快速开始
+**方式 B：本机安装 PostgreSQL，由 rnet 代管启动**。把安装目录的 `bin` 与数据
+目录填进 `config.json`，连接失败时 rnet 会自动拉起实例并建库：
+
+```json
+{
+  "database": {
+    "dsn": "postgres://postgres:你的密码@127.0.0.1:5433/rnet"
+  },
+  "postgres": {
+    "bin": "C:\\Program Files\\PostgreSQL\\15\\bin",
+    "data_dir": "C:\\Program Files\\PostgreSQL\\15\\data",
+    "port": 5433
+  }
+}
+```
+
+### 4. 初始化（探测数据库 + 建库 + 配 LLM）
+
+```powershell
+.\.venv\Scripts\python.exe first_setup.py
+```
+
+向导会：探测/拉起 PostgreSQL → 按 DSN 建库（默认 `rnet`）→ 建 schema 并执行
+迁移 → 询问 LLM 名称/模型/端点/API key 并设为激活。已有 `config.json` 时可重复
+运行改配置。
+
+### 5. 安装武器（可选）
+
+```powershell
+.\.venv\Scripts\python.exe weap\install.py --help
+.\.venv\Scripts\python.exe weap\install.py install --only httpx,ffuf,nmap --dry-run   # 只看下载地址/体积
+.\.venv\Scripts\python.exe weap\install.py install --only httpx,ffuf,nmap
+.\.venv\Scripts\python.exe weap\install.py doctor
+```
+
+不安装武器只有 Bash/curl 等基础能力，`weap list` 会显示 `missing`。体积参考
+（Windows amd64；解压后）：
+
+| 工具 | 压缩包 | 解压后 | 说明 |
+| --- | --- | --- | --- |
+| httpx | 18.6 MB | 53.0 MB | GitHub Release ZIP |
+| ffuf | 4.5 MB | 10.4 MB | GitHub Release ZIP |
+| nmap | 22.9 MB | 41.2 MB | nmap.org win32 zip（含 scripts/nselib） |
+| impacket | — | 随 `.venv` | 走 pip（PyPI），不单独下载二进制 |
+
+主机层工具（hydra / masscan / naabu）只登记、不自动下载，需自行安装并放入 PATH。
+
+### 6. 自检
 
 ```powershell
 .\.venv\Scripts\python.exe pytex.py doctor
-.\.venv\Scripts\python.exe pytex.py run "对 https://example.com 做授权渗透测试"
-.\.venv\Scripts\python.exe pytex.py tasks
-.\.venv\Scripts\python.exe pytex.py watch 224
-.\.venv\Scripts\python.exe pytex.py report 224
+```
+
+期望输出：
+
+```
+tables: 56 expected / 56 present
+missing tables: -
+missing columns: -
+migrations applied: 001_stopped_status, 002_direct_first_intent, 003_weapon_graph,
+                    004_kernel_backend, 004_memory
+```
+
+迁移条数随版本增加（当前 5 条），只要 `missing tables/columns` 为 `-` 即正常。
+
+### 7. 建任务并跑一轮
+
+```powershell
+.\.venv\Scripts\python.exe pytex.py new "https://example.com"
+.\.venv\Scripts\python.exe pytex.py scope add <task_id> root_domain example.com
+.\.venv\Scripts\python.exe pytex.py resume <task_id>
+.\.venv\Scripts\python.exe pytex.py watch <task_id>
+.\.venv\Scripts\python.exe pytex.py report <task_id>
 ```
 
 交互式终端（推荐）：
 
 ```powershell
 .\.venv\Scripts\python.exe pytex.py
-rnet> tree
-rnet> cd c38
-c38> 这个漏洞怎么复现？
+rnet> new "https://example.com"
+rnet> scope add <task_id> root_domain example.com
+rnet> resume <task_id>
+rnet> watch <task_id>
+rnet> report <task_id>
 ```
+
+> `scope add` 的 `<kind>` 取 `company / root_domain / subdomain / ip / cidr / icp / keyword`。
 
 ## 命令速查
 

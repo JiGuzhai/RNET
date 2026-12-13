@@ -524,6 +524,55 @@ def _table(items: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def _plan_install(item: dict[str, Any]) -> str:
+    """只解析下载地址、不下载（``--dry-run`` 用）；返回一行说明。"""
+    name = str(item.get("name") or "-")
+    source = str(item.get("source") or "")
+    if source == "pypi:impacket":
+        return "%s: pypi 包（impacket %s），由 pip 安装到 .venv" % (
+            name, item.get("version") or "latest"
+        )
+    if source == "nmap.org":
+        page = _fetch_text("https://nmap.org/dist/")
+        versions = sorted(
+            {m.group(1) for m in re.finditer(r"nmap-([0-9.]+)-win32\.zip", page)},
+            key=_version_key,
+        )
+        if not versions:
+            raise RuntimeError("nmap.org/dist 没有找到 win32 zip")
+        version = versions[-1]
+        return "%s: nmap-%s-win32.zip  https://nmap.org/dist/nmap-%s-win32.zip" % (
+            name, version, version
+        )
+    if source.startswith("github:"):
+        repo = source[len("github:"):].strip()
+        release = _github_release(repo)
+        asset, url = _pick_asset(release, name)
+        return "%s: %s  %s" % (name, asset, url)
+    if bool(item.get("host_layer")) or source == "system":
+        return "%s: system/host-layer，需手动安装（脚本不下载）" % name
+    return "%s: 未知 source %r，跳过" % (name, source)
+
+
+#: 命令行用法（``--help``）。
+USAGE = """pytex 武器库安装器
+
+用法: install.py <命令> [选项]
+
+命令:
+  list                            列出 manifest（默认）
+  install --only a,b [--dry-run]  安装指定工具；--dry-run 只解析下载地址不下载
+  verify                          校验已装工具能否执行
+  doctor                          对照 manifest 与磁盘/可执行状态
+  enable|disable <name>|--all     开关武器（只改 manifest.enabled）
+  --help                          本页
+
+说明:
+  - 只下载 GitHub Releases 的 Windows amd64 ZIP / nmap.org 的 win32 zip；
+  - 主机层工具（hydra/masscan/naabu 等）只登记、不自动下载；
+  - impacket 走 pip（PyPI），装在 .venv 里。"""
+
+
 def _only_names(argv: list[str]) -> tuple[list[str], bool]:
     allow_host = "--allow-host-layer" in argv
     names: list[str] = []
@@ -553,16 +602,34 @@ def _file_status(item: dict[str, Any]) -> tuple[bool, str]:
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     sub = args[0].lower() if args else "list"
+    if sub in ("-h", "--help", "help"):
+        print(USAGE)
+        return 0
     try:
         items = _load_manifest()
         if sub in ("list", "ls"):
             print(_table(items))
             return 0
         if sub == "install":
+            dry_run = "--dry-run" in args[1:]
             names, allow_host = _only_names(args[1:])
             if not names:
                 print("错误: install 需要 --only <名称,名称>")
                 return 2
+            if dry_run:
+                failed = 0
+                for name in names:
+                    item = _entry(items, name)
+                    if item is None:
+                        print("错误: manifest 没有工具 %s" % name)
+                        failed += 1
+                        continue
+                    try:
+                        print("DRY-RUN " + _plan_install(item))
+                    except Exception as exc:  # noqa: BLE001 - 单个工具失败不影响其它
+                        failed += 1
+                        print("DRY-RUN 错误: %s: %s" % (name, str(exc)[:200]))
+                return 1 if failed else 0
             failed = 0
             for name in names:
                 item = _entry(items, name)

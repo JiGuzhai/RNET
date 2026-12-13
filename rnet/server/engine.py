@@ -551,6 +551,9 @@ class Engine:
         if not self.ready_for(task):
             log.info("[engine] 任务 %s 暂无可用的 LLM 配置,等配置后再启动", task.id)
             return False
+        if _task_scope_empty(_db_of(self), getattr(task, "id", 0)):
+            log.info("[engine] 任务 %s 未设置范围(scope),拒绝启动", task.id)
+            return False
 
         # 启动触发器调度器(幂等)。任务执行会往 activity 写 tool_result,
         # 调度器轮询这些行来执行 on_tool_call 触发器(如 reporter 写报告)。
@@ -2697,6 +2700,22 @@ def _db_of(engine: Any) -> Any:
     return db
 
 
+def _task_scope_empty(db: Any, task_id: Any) -> bool:
+    """任务是否没有任何 task_scope 行（查不到表/值按「非空」处理，避免误拦）。"""
+    if db is None:
+        return False
+    try:
+        tid = int(task_id or 0)
+        if tid <= 0:
+            return False
+        count = db.fetch_val(
+            "SELECT COUNT(*) FROM task_scope WHERE task_id=%s", (tid,)
+        )
+        return int(count or 0) == 0
+    except Exception:  # noqa: BLE001 - 旧库缺表时不贸然拦截
+        return False
+
+
 def _scope_discipline_targets(db: Any, task_id: Any) -> tuple[list[str], list[str]]:
     """任务 scope 里的 (域名, 显式 IP/CIDR)；开关关闭/无 scope 返回空。"""
     if db is None:
@@ -3302,8 +3321,35 @@ def _engine_ready_for(self: Engine, task: Any) -> bool:
     except Exception:  # noqa: BLE001
         return False
 
+
+def _engine_ready_reason(self: Engine, task: Any) -> str:
+    """返回不能启动的原因；空串表示可以启动。
+
+    取值：``kernel_unavailable`` / ``no_llm`` / ``no_scope`` /
+    ``store_missing`` / ``admission``。
+    """
+    if not self._kernel_ok:
+        return "kernel_unavailable"
+    try:
+        if _llm_config(self.manager, task) is None:
+            return "no_llm"
+    except Exception:  # noqa: BLE001
+        return "no_llm"
+    if self._store(task) is None:
+        return "store_missing"
+    if _task_scope_empty(_db_of(self), getattr(task, "id", 0)):
+        return "no_scope"
+    try:
+        if self._admission_blocks(task):
+            return "admission"
+    except Exception as exc:  # noqa: BLE001
+        log.warning("[engine] task %s 准入判断失败，按放行处理: %s", getattr(task, "id", "?"), exc)
+    return ""
+
+
 Engine.ready = _engine_ready          # type: ignore[attr-defined]
 Engine.ready_for = _engine_ready_for  # type: ignore[attr-defined]
+Engine.ready_reason = _engine_ready_reason  # type: ignore[attr-defined]
 
 __all__ += ["_llm_config"]
 # ================================================================ 任务启动序列
@@ -3460,14 +3506,20 @@ def _split_goals(
                 )
     return goals[:4] or fallback, False
 
-def launch_task(engine: Engine, task: Any) -> bool:
+def launch_task(engine: Engine, task: Any) -> tuple[bool, str]:
     """建任务后的启动序列:写目标节点 → 启动引擎。对应 ``launchTask``。
 
-    返回是否启动了引擎。
+    返回 ``(ok, reason)``；``reason`` 为空表示已启动，否则取值为
+    ``store_missing`` / ``kernel_unavailable`` / ``no_llm`` / ``no_scope`` /
+    ``admission``。未就绪时**不做目标拆解**，任务保留在库里。
     """
+    reason = engine.ready_reason(task)
+    if reason:
+        log.info("[launch] task %s 未启动: %s", getattr(task, "id", "?"), reason)
+        return False, reason
     store = engine._store(task)
     if store is None:
-        return False
+        return False, "store_missing"
     description = str(getattr(task, "description", "") or "")
     goal = str(getattr(task, "goal", "") or "")
 
@@ -3475,7 +3527,9 @@ def launch_task(engine: Engine, task: Any) -> bool:
         # 首轮直派：创建时已经写好 open intent。这里跳过目标拆解（那也是一次
         # planner 调用），直接启动引擎让 worker 认领；planner 之后照常接管。
         log.info("[launch] task %s 首轮直派：跳过目标拆解，直接交给 worker", task.id)
-        return engine.run(task)
+        if engine.run(task):
+            return True, ""
+        return False, engine.ready_reason(task) or "admission"
 
     goals, written_by_tool = _split_goals(engine, task, description, goal)
     if not written_by_tool:
@@ -3494,7 +3548,9 @@ def launch_task(engine: Engine, task: Any) -> bool:
         for item in goals:
             engine._emit_activity(task, "planner", "text", item["text"])
 
-    return engine.run(task)
+    if engine.run(task):
+        return True, ""
+    return False, engine.ready_reason(task) or "admission"
 
 __all__ += [
     "GOAL_SPLIT_SYSTEM",

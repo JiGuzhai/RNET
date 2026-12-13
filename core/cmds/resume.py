@@ -25,14 +25,12 @@ def _error(text: Any) -> str:
 
 
 def _id(raw: Any) -> int:
-    text = str(raw or "").strip().lstrip("#")
-    try:
-        value = int(text)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("task_id 必须是正整数") from exc
-    if value <= 0:
-        raise ValueError("task_id 必须是正整数")
-    return value
+    from core import ids
+
+    kind, value = ids.parse_ref(raw)
+    if kind not in ("", "tsk") or value <= 0:
+        raise ValueError("task_id 必须是正整数（如 t12 或 12）")
+    return int(value)
 
 
 def _action(session: Any, tid: int) -> str:

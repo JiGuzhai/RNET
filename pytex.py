@@ -91,16 +91,28 @@ def _install_break_handler() -> None:
 
 def _enter_runtime():
     """建 Runtime；启动失败打印一行并退出 1（不打印任何启动步骤）。"""
-    from core.runtime import Runtime, StartupError
+    from core.runtime import Runtime, StartupError, health_lines
     from core.screen import Startup
 
+    hint = health_lines(env=True)
+    if hint:
+        print(hint, file=sys.stderr)
     starter = Startup(tty=False)
     rt = Runtime(with_proxy=True, auto_start_pg=True)
     try:
         rt.__enter__()
     except StartupError as exc:
-        starter.abort(str(exc))
+        text = str(exc)
+        if "postgres" in text.lower() or "连接" in text or "ping" in text.lower():
+            print(
+                "[!] PostgreSQL 未连接：检查 database.dsn，或运行 python first_setup.py",
+                file=sys.stderr,
+            )
+        starter.abort(text)
         raise SystemExit(1) from exc
+    hint = health_lines(rt, env=False)
+    if hint:
+        print(hint, file=sys.stderr)
     return rt
 
 
@@ -123,9 +135,15 @@ def _run_goal(goal: str) -> int:
 
     必须留在同一进程：引擎/worker 都是本进程的线程，进程退出任务就停了。
     """
+    from core.runtime import launch_failure_text
+
     rt = _enter_runtime()
     try:
-        task = rt.new_task(goal)
+        task = rt.new_task(goal, notify=False)
+        if not bool(getattr(task, "launch_ok", True)):
+            reason = str(getattr(task, "launch_reason", "") or "")
+            print(launch_failure_text(task, reason), file=sys.stderr, flush=True)
+            return 1
         task_id = int(getattr(task, "id", 0) or 0)
         print(
             "task #%d 已创建，开始跟随（Ctrl-C 只停止跟随，任务仍在库里）" % task_id,
