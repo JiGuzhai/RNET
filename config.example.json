@@ -1,0 +1,10 @@
+{
+  "database": {
+    "dsn": "postgres://postgres@127.0.0.1:5432/rnet"
+  },
+  "postgres": {
+    "bin": "",
+    "data_dir": "",
+    "port": 5432
+  }
+}

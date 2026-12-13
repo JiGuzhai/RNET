@@ -1,0 +1,25 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies (skip Windows-only packages)
+        run: |
+          grep -vE '^(pyreadline3|pywinpty)==' requirements.txt > /tmp/req.txt
+          python -m pip install --upgrade pip
+          pip install -r /tmp/req.txt
+      - name: Compile
+        run: python -m compileall -q rnet core
+      - name: Import packages
+        run: python -c "import rnet, core"
+      - name: CLI help
+        run: python pytex.py --help

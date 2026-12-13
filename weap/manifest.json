@@ -1,0 +1,159 @@
+[
+  {
+    "name": "impacket",
+    "kind": "ad-attack",
+    "path": ".venv/Scripts/secretsdump.py",
+    "installed": true,
+    "version": "0.13.1",
+    "source": "pypi:impacket",
+    "risk": "high",
+    "host_layer": true,
+    "description": "SMB/LDAP/Kerberos 攻击套件（仅限 scope 内显式 IP）",
+    "usage": "secretsdump.py -just-dc <domain>/<user>@<scope 内 IP>",
+    "enabled": true,
+    "summary": "SMB/LDAP/Kerberos 攻击套件（仅限 scope 内显式 IP）",
+    "state": "verified",
+    "effects": [
+      "net-connect",
+      "exec",
+      "host-layer"
+    ],
+    "authority": "dangerous"
+  },
+  {
+    "name": "hydra",
+    "kind": "brute-force",
+    "path": "bin/hydra.exe",
+    "installed": false,
+    "version": "",
+    "source": "system",
+    "risk": "high",
+    "host_layer": true,
+    "description": "在线口令爆破（主机层，暂不安装）",
+    "usage": "hydra -l user -P wordlists/pass.txt target ssh",
+    "enabled": true,
+    "summary": "在线口令爆破（主机层，暂不安装）",
+    "state": "missing",
+    "effects": [
+      "net-connect",
+      "exec",
+      "host-layer"
+    ],
+    "authority": "dangerous"
+  },
+  {
+    "name": "host-layer",
+    "kind": "capability",
+    "path": "",
+    "installed": false,
+    "version": "",
+    "source": "",
+    "risk": "low",
+    "host_layer": true,
+    "description": "主机层能力（requires 边的目标）",
+    "usage": "",
+    "enabled": true,
+    "summary": "主机层能力（requires 边的目标）",
+    "state": "missing",
+    "effects": [],
+    "authority": "normal"
+  },
+  {
+    "name": "ffuf",
+    "kind": "fuzz",
+    "path": "bin/ffuf.exe",
+    "installed": true,
+    "version": "2.3.0",
+    "source": "github:ffuf/ffuf",
+    "risk": "low",
+    "host_layer": false,
+    "description": "目录与参数 fuzz",
+    "usage": "ffuf -w wordlists/common.txt -u https://target/FUZZ",
+    "enabled": true,
+    "summary": "目录与参数 fuzz",
+    "state": "verified",
+    "effects": [
+      "net-connect"
+    ],
+    "authority": "normal"
+  },
+  {
+    "name": "masscan",
+    "kind": "host-scan",
+    "path": "bin/masscan.exe",
+    "installed": false,
+    "version": "",
+    "source": "system",
+    "risk": "high",
+    "host_layer": true,
+    "description": "高速端口扫描（主机层，暂不安装）",
+    "usage": "masscan -p1-65535 target",
+    "enabled": true,
+    "summary": "高速端口扫描（主机层，暂不安装）",
+    "state": "missing",
+    "effects": [
+      "net-connect",
+      "host-layer"
+    ],
+    "authority": "dangerous"
+  },
+  {
+    "name": "naabu",
+    "kind": "host-scan",
+    "path": "bin/naabu.exe",
+    "installed": false,
+    "version": "",
+    "source": "github:projectdiscovery/naabu",
+    "risk": "high",
+    "host_layer": true,
+    "description": "快速端口扫描（主机层，暂不安装）",
+    "usage": "naabu -host target",
+    "enabled": true,
+    "summary": "快速端口扫描（主机层，暂不安装）",
+    "state": "missing",
+    "effects": [
+      "net-connect",
+      "host-layer"
+    ],
+    "authority": "dangerous"
+  },
+  {
+    "name": "nmap",
+    "kind": "host-scan",
+    "path": "bin/nmap/nmap.exe",
+    "installed": true,
+    "version": "7.92",
+    "source": "nmap.org",
+    "risk": "high",
+    "host_layer": true,
+    "description": "端口与服务识别（仅限 scope 内显式 IP/CIDR）",
+    "usage": "nmap -sV -Pn --top-ports 100 <scope 内 IP>",
+    "enabled": true,
+    "summary": "端口与服务识别（仅限 scope 内显式 IP/CIDR）",
+    "state": "verified",
+    "effects": [
+      "net-connect",
+      "host-layer"
+    ],
+    "authority": "dangerous"
+  },
+  {
+    "name": "httpx",
+    "kind": "web-recon",
+    "path": "bin/httpx.exe",
+    "installed": true,
+    "version": "v1.13.0",
+    "source": "github:projectdiscovery/httpx",
+    "risk": "low",
+    "host_layer": false,
+    "description": "HTTP 探测：状态码/标题/技术栈",
+    "usage": "httpx -l urls.txt -title -tech-detect",
+    "enabled": true,
+    "summary": "HTTP 探测：状态码/标题/技术栈",
+    "state": "verified",
+    "effects": [
+      "net-connect"
+    ],
+    "authority": "normal"
+  }
+]

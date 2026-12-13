@@ -1,0 +1,29 @@
+# runtime data / local state (never publish)
+data/
+.venv/
+weap/bin/
+weap/_tmp/
+weap/install.log
+config.json
+
+# caches / build artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+node_modules/
+_archive/
+
+# logs / temp / local exports
+*.log
+*.err
+*.pid
+*.zip
+.history
+.DS_Store
+
+# secrets / environment
+.env
+*.pem
+*.key
