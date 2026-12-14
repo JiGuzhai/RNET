@@ -57,7 +57,7 @@ def ask(prompt: str, default: str = "", secret: bool = False) -> str:
     except (EOFError, KeyboardInterrupt):
         print("\n已取消。")
         raise SystemExit(1)
-    return answer.strip() or default
+    return answer.lstrip("\ufeff").strip() or default
 
 
 def ask_yes(prompt: str, default: bool = True) -> bool:
