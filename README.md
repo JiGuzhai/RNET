@@ -7,7 +7,7 @@ python -m venv .venv                             建虚拟环境
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt   装依赖
 copy config.example.json config.json             写 database.dsn（必须是 UTF-8 无 BOM）
 .\.venv\Scripts\python.exe first_setup.py        配置 LLM（建库可以跳过）
-.\.venv\Scripts\python.exe weap/install.py install   下载 httpx/ffuf/nmap/impacket
+.\.venv\Scripts\python.exe weap/install.py install --only httpx,ffuf,nmap   下载三个武器（impacket 已在依赖里）
 .\.venv\Scripts\python.exe pytex.py doctor       检查库结构与迁移，期望 56 张表
 .\.venv\Scripts\python.exe pytex.py new "对 https://example.com 做授权测试"   建任务，此时不启动
 .\.venv\Scripts\python.exe pytex.py scope add t1 root_domain example.com   声明测试范围
