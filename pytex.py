@@ -277,8 +277,17 @@ def _runner_main(raw_args: list[str]) -> int:
 
     from rnet.db.tasks import is_terminal
 
-    rt = _enter_runtime(with_proxy=False)
+    rt = _enter_runtime(with_proxy=True)
     try:
+        try:
+            addr = rt.proxy_listen_addr()
+        except Exception:  # noqa: BLE001
+            addr = ""
+        print(
+            "_runner: proxy %s capture=%s"
+            % (addr or "未启动", "on" if getattr(rt, "traffic", None) is not None else "off"),
+            flush=True,
+        )
         row = rt.db.get_task(task_id)
         if row is None:
             print("_runner: 任务 t%d 不存在" % task_id, flush=True)
@@ -304,13 +313,22 @@ def _runner_main(raw_args: list[str]) -> int:
         status = str(getattr(row, "status", "") or "")
         if "已恢复" not in result and status != "running":
             return 1
+        ticks = 0
         while True:
             row = rt.db.get_task(task_id)
             status = str(getattr(row, "status", "") or "")
             if is_terminal(status):
                 print("_runner: task t%d %s" % (task_id, status), flush=True)
                 return 0 if status == "done" else 1
-            time.sleep(1.0)
+            ticks += 1
+            if ticks % 10 == 0:
+                # 每 5 秒写一行进度，保证 detached runner 的日志持续增长。
+                print(
+                    "_runner: task t%d 仍在运行（heartbeat，status=%s）"
+                    % (task_id, status or "?"),
+                    flush=True,
+                )
+            time.sleep(0.5)
     except KeyboardInterrupt:
         print("_runner: 收到 Ctrl-C，退出", flush=True)
         return 0
@@ -318,10 +336,30 @@ def _runner_main(raw_args: list[str]) -> int:
         rt.__exit__(None, None, None)
 
 
+def _open_db_only():
+    """只连库（不建 Engine/代理），供前台 tail 读取状态。"""
+    from core import config
+    from core.runtime import open_database
+
+    conninfo, source = config.resolve_dsn()
+    db, _source = open_database(conninfo, source, auto_start=True)
+    return db
+
+
+def _read_new_log(log_path: Path, offset: int) -> tuple[str, int]:
+    try:
+        data = log_path.read_bytes()
+    except OSError:
+        return "", offset
+    if len(data) <= offset:
+        return "", offset
+    chunk = data[offset:]
+    return chunk.decode("utf-8", "replace"), len(data)
+
+
 def _resume_cli(raw_args: list[str]) -> int:
-    """``resume <id>``：默认前台跟随；--no-follow 用 detached runner 后台跑。"""
+    """``resume <id>``：runner 先行，前台只 tail 日志，不再在进程内跑 engine。"""
     from core import ids
-    from core import read
 
     follow = True
     task_id = 0
@@ -336,11 +374,12 @@ def _resume_cli(raw_args: list[str]) -> int:
         print("用法: python pytex.py resume <id> [--no-follow]", file=sys.stderr)
         return 2
 
-    from console import Session
+    from core import config as core_config
+    from rnet.db.tasks import is_terminal
 
-    rt = _enter_runtime()
+    db = _open_db_only()
     try:
-        row = rt.db.get_task(task_id)
+        row = db.get_task(task_id)
         if row is None:
             print("任务 t%d 不存在" % task_id, file=sys.stderr)
             return 1
@@ -349,69 +388,69 @@ def _resume_cli(raw_args: list[str]) -> int:
             print("任务 t%d 已是终态 %s，不能 resume" % (task_id, status), file=sys.stderr)
             return 1
 
-        if not follow:
-            # 已有存活 runner 时不重复拉起
-            from core import config as core_config
-
-            pid = _latest_runner_pid(rt.db, task_id)
-            if pid and core_config.pid_alive(pid):
-                print(
-                    "任务 t%d 已在后台运行（runner pid=%d）" % (task_id, pid),
-                    flush=True,
-                )
-                return 0
-            pid, log_path = _spawn_runner(task_id)
+        pid = _latest_runner_pid(db, task_id)
+        alive = bool(pid) and core_config.pid_alive(pid)
+        if not alive:
+            try:
+                pid, log_path = _spawn_runner(task_id)
+            except Exception as exc:  # noqa: BLE001
+                print("启动后台 runner 失败: %s" % exc, file=sys.stderr)
+                return 1
             print(
                 "任务 t%d 已在后台运行（runner pid=%d，日志 %s）"
                 % (task_id, pid, log_path),
                 flush=True,
             )
+        else:
+            log_path = _runner_log_path(task_id)
+            print(
+                "任务 t%d 已有 runner pid=%d，直接 tail（日志 %s）"
+                % (task_id, pid, log_path),
+                flush=True,
+            )
+
+        if not follow:
             return 0
 
-        session = Session(rt, plain=True)
-        print(session.header())
-        result = str(session.run("resume t%d" % task_id) or "")
-        print(result, flush=True)
-        row = rt.db.get_task(task_id)
-        status = str(getattr(row, "status", "") or "")
-        if "已恢复" not in result and status != "running":
-            return 1
-        task, _ok = rt.manager.task(str(task_id))
-        if task is None:
-            task = read.task(rt.db, task_id)
-        if task is None:
-            print("任务 t%d 无法加载，无法跟随" % task_id, file=sys.stderr)
-            return 1
-        print(
-            "task t%d 已恢复，开始跟随（Ctrl-C 只脱离，任务仍在运行）" % task_id,
-            flush=True,
-        )
-
-        def _printer(activity) -> None:
-            print(_activity_line(activity), flush=True)
-
+        offset = 0
+        dead_rounds = 0
+        print("开始 tail（Ctrl-C 只脱离，任务仍在后台运行）", flush=True)
         try:
-            for _activity in rt.follow(task, printer=_printer):
-                pass
+            while True:
+                try:
+                    row = db.get_task(task_id)
+                except Exception:  # noqa: BLE001 - 短暂断连按未终态处理
+                    row = None
+                status = str(getattr(row, "status", "") or "") if row is not None else ""
+                chunk, offset = _read_new_log(Path(log_path), offset)
+                if chunk:
+                    print(chunk, end="", flush=True)
+                if status and is_terminal(status):
+                    print("task t%d %s" % (task_id, status), flush=True)
+                    return 0 if status == "done" else 1
+                if pid and not core_config.pid_alive(pid):
+                    dead_rounds += 1
+                    if dead_rounds >= 4:
+                        chunk, offset = _read_new_log(Path(log_path), offset)
+                        if chunk:
+                            print(chunk, end="", flush=True)
+                        print("runner pid=%d 已退出，任务 %s" % (pid, status or "?"), flush=True)
+                        return 0 if status == "done" else 1
+                else:
+                    dead_rounds = 0
+                time.sleep(0.5)
         except KeyboardInterrupt:
-            _detach_parent_runtime(rt, task_id)
-            try:
-                pid, log_path = _spawn_runner(task_id, takeover=True)
-            except Exception as exc:  # noqa: BLE001
-                print("脱离失败，无法启动后台 runner: %s" % exc, file=sys.stderr)
-                return 1
             print(
                 "\n已脱离，任务仍在后台运行（t%d，runner pid=%d，日志 %s）"
                 % (task_id, pid, log_path),
                 flush=True,
             )
             return 130
-        row = rt.db.get_task(task_id)
-        status = str(getattr(row, "status", "") or "-")
-        print("task t%d %s" % (task_id, status), flush=True)
-        return 0 if status == "done" else 1
     finally:
-        rt.__exit__(None, None, None)
+        try:
+            db.close()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _run_command(line: str) -> int:
