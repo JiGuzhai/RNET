@@ -72,6 +72,71 @@ def _weapon_state(item: Any) -> str:
     return str(getattr(item, "state", "") or "missing")
 
 
+def _weapon_exists(item: Any, root: str) -> bool:
+    """按 weap 的文件规则判断武器是否真的存在（不跑二进制）。"""
+    from pathlib import Path
+
+    if isinstance(item, dict):
+        source = str(item.get("source") or "")
+        raw_path = str(item.get("path") or "")
+    else:
+        source = str(getattr(item, "source", "") or "")
+        raw_path = str(getattr(item, "path", "") or "")
+    if source == "pypi:impacket":
+        return (Path(root) / ".venv" / "Scripts" / "secretsdump.py").is_file()
+    if not raw_path:
+        return True  # 能力行（host-layer）没有文件
+    path = Path(raw_path)
+    if not path.is_absolute():
+        path = Path(root) / "weap" / path
+    return path.is_file()
+
+
+def reconcile_weapon_states(db: Any) -> int:
+    """把文件已不存在的武器状态降为 missing；不动用户 enabled 开关。
+
+    迁移种子把 impacket/ffuf/nmap/httpx 写成 installed，但全新克隆没有
+    ``weap/bin``。启动/doctor 各跑一次，避免横幅把缺失武器算成可用。
+    """
+    if db is None:
+        return 0
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    try:
+        items = list(db.list_weapons() or [])
+    except Exception as exc:  # noqa: BLE001
+        log.debug("reconcile weapons: list failed: %s", exc)
+        return 0
+    changed = 0
+    for item in items:
+        if isinstance(item, dict):
+            name = str(item.get("name") or "")
+        else:
+            name = str(getattr(item, "name", "") or "")
+        if not name:
+            continue
+        state = _weapon_state(item)
+        if state == "missing":
+            continue
+        if _weapon_exists(item, root):
+            continue
+        try:
+            mark = getattr(db, "mark_weapon_missing", None)
+            if callable(mark):
+                mark(name)
+            else:
+                # 兜底：直接写 state，保留 enabled 开关（不走状态机）。
+                db.exec(
+                    "UPDATE weapon_nodes SET state='missing', updated_at=now() WHERE name=%s",
+                    (name,),
+                )
+            changed += 1
+        except Exception as exc:  # noqa: BLE001 - 必须留下原因，不能静默吞
+            log.warning("reconcile weapons: %s -> missing 失败: %s", name, exc)
+    if changed:
+        log.info("reconcile weapons: %d 项文件不存在 -> missing", changed)
+    return changed
+
+
 def startup_issues(rt: Any = None, *, env: bool = True) -> list[str]:
     """首次运行体检：只返回缺项，全通过返回空列表。
 
@@ -360,6 +425,10 @@ def schema_report(db: Any = None) -> str:
     if own:
         db, _source = open_database(*config.resolve_dsn())
     try:
+        try:
+            reconcile_weapon_states(db)
+        except Exception as exc:  # noqa: BLE001 - 诊断不应被武器对账拖垮
+            log.debug("schema_report: weapon reconcile failed: %s", exc)
         present = {
             str(row[0])
             for row in db.fetch_all(
@@ -680,6 +749,10 @@ class Runtime:
         except Exception as exc:  # noqa: BLE001
             self._step("agents", "load failed: " + str(exc)[:80], ok=False)
 
+        try:
+            reconcile_weapon_states(self.db)
+        except Exception as exc:  # noqa: BLE001 - 对账失败不能挡住启动
+            log.debug("reconcile weapons at startup failed: %s", exc)
         try:
             self._step("weapons", _weapons_step_detail(self.db))
         except Exception as exc:  # noqa: BLE001 - 武器清单不能挡住启动

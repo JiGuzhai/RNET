@@ -219,7 +219,7 @@ def load_local_postgres() -> dict[str, str]:
 
     path = os.path.join(project_root(), "config.json")
     try:
-        with open(path, encoding="utf-8") as handle:
+        with open(path, encoding="utf-8-sig") as handle:
             data = json.load(handle)
     except (OSError, ValueError):
         return {}

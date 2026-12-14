@@ -99,16 +99,21 @@ def config_path() -> Path:
 def load() -> Config:
     """读取并解析配置文件。
 
-    文件缺失或不可读时返回空 Config(调用方回退到默认值),不抛异常。
-    非法 JSON 同样被吞掉 —— 与 Go 版 ``_ = json.Unmarshal`` 的行为一致。"""
+    文件缺失或不可读时返回空 Config（调用方回退默认值）；JSON 损坏时抛
+    :class:`ConfigError` 并给出行列，避免被误报成“未提供 database”。"""
     try:
-        raw = config_path().read_text(encoding="utf-8")
+        raw = config_path().read_text(encoding="utf-8-sig")
     except OSError:
         return Config()
     try:
         data = json.loads(raw)
-    except (json.JSONDecodeError, ValueError):
-        return Config()
+    except json.JSONDecodeError as exc:
+        raise ConfigError(
+            "config.json JSON 解析失败: %d:%d（%s）；请确认 UTF-8 无 BOM"
+            % (exc.lineno, exc.colno, exc.msg)
+        ) from exc
+    except ValueError as exc:
+        raise ConfigError("config.json JSON 解析失败: %s；请确认 UTF-8 无 BOM" % exc) from exc
     if not isinstance(data, dict):
         return Config()
 

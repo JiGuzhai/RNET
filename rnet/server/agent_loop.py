@@ -396,11 +396,15 @@ class AgentLoop:
         self._emit(LAYER_AGENT, "planner 轮 #%d" % self.budget.agent_used)
         try:
             decision = self.engine._call_planner(self.task, self.store, [], final=False)
-        except Exception as exc:  # noqa: BLE001 - 单轮失败不该打死循环
+        except Exception as exc:  # noqa: BLE001 - LLM 失败按不可用处理，不能静默 done
             log.warning("[agent_loop] task %s planner 轮失败: %s", self.task_id, exc)
-            self._emit(LAYER_AGENT, "planner 轮失败: %s" % exc)
+            finished = self.engine._report_llm_failure(self.task, self.runtime, exc)
+            if finished:
+                return True
             self._idle_wait()
             return False
+        self.runtime.llm_failures = 0
+        self.runtime.llm_last_error = ""
         if decision.goal_met:
             self._emit(LAYER_AGENT, "planner 判定目标达成: %s" % (decision.reason or ""))
             self.reminder.finish(done=True)

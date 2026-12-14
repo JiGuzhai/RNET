@@ -149,6 +149,9 @@ class TaskRuntime:
     planner_round: int = 0
     last_activity: float = 0.0
     llm_calls: int = 0
+    #: 连续 LLM 调用失败次数（成功一次即清零）；达到阈值任务落 failed。
+    llm_failures: int = 0
+    llm_last_error: str = ""
     #: planner 已判定 goal_met，但还有活跃意图；等活跃意图全部结算后再收尾。
     pending_goal_met: bool = False
     #: 累积的触发事件(对应 Go 的 pendingTriggers)。
@@ -598,6 +601,11 @@ class Engine:
             log.warning("[engine] task %s 落 running 失败: %s", task.id, exc)
         self._ensure_heartbeat()
 
+        # 启动/恢复前必须确保任务有 goal：launch_task 因无 scope 提前返回时
+        # 会跳过目标拆解，直接 run 会进 goalless 分支被误判 done。
+        if not self._ensure_goal_before_run(task, runtime):
+            return False
+
         # 原生内核：用 AgentLoop 替代「planner 线程 + N 个 worker 线程」的外层
         # 编排；其它后端完全走原路径（行为不变）。
         backend_name = ""
@@ -685,6 +693,72 @@ class Engine:
     @staticmethod
     def _store(task: Any) -> Any:
         return getattr(task, "store", None)
+
+    def _ensure_goal_before_run(self, task: Any, runtime: TaskRuntime) -> bool:
+        """任务无 goal 时先做一次目标拆解；LLM 失败则落 failed，绝不进 goalless。"""
+        store = self._store(task)
+        if store is None:
+            return True
+        if getattr(task, "direct_first_intent", False):
+            # 显式种子意图的任务允许没有 goal（由意图驱动），保留原语义。
+            return True
+        db = _db_of(self)
+        exp_id = int(getattr(store, "exp_id", 0) or 0)
+        if exp_id <= 0 or db is None:
+            return True
+        try:
+            goals_total = int(
+                db.fetch_val(
+                    "SELECT COUNT(*) FROM exploration_nodes "
+                    "WHERE exploration_id=%s AND kind='goal'",
+                    (exp_id,),
+                )
+                or 0
+            )
+        except Exception:  # noqa: BLE001 - 查询失败不拦截
+            return True
+        if goals_total > 0:
+            return True
+        description = str(getattr(task, "description", "") or "")
+        goal = str(getattr(task, "goal", "") or "")
+        try:
+            goals, written_by_tool = _split_goals(
+                self, task, description, goal, strict=True
+            )
+        except Exception as exc:  # noqa: BLE001 - LLM 不可用必须落 failed
+            message = " ".join(str(exc or "").split())[:200] or "上游调用失败"
+            log.warning("[launch] task %s 启动前目标拆解失败: %s", task.id, message)
+            runtime.llm_failures = int(getattr(runtime, "llm_failures", 0) or 0) + 1
+            runtime.llm_last_error = message
+            self._emit_activity(task, "system", "text", "LLM 不可用：" + message)
+            self._finish_task(task, "LLM 不可用：" + message, done=False)
+            return False
+        if not written_by_tool:
+            for item in goals:
+                payload: dict[str, Any] = {"text": item["text"], "summary": item["text"]}
+                if item.get("vuln_class"):
+                    payload["vuln_class"] = item["vuln_class"]
+                try:
+                    store.add_goal(payload, "planner")
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("[launch] task %s 写目标失败: %s", task.id, exc)
+        if goals:
+            self._emit_activity(task, "planner", "round", "第 0 轮目标拆解")
+        try:
+            goals_total = int(
+                db.fetch_val(
+                    "SELECT COUNT(*) FROM exploration_nodes "
+                    "WHERE exploration_id=%s AND kind='goal'",
+                    (exp_id,),
+                )
+                or 0
+            )
+        except Exception:  # noqa: BLE001
+            goals_total = 0
+        if goals_total <= 0:
+            self._finish_task(task, "任务未初始化：无目标、无已完成意图", done=False)
+            return False
+        return True
 
     #: runner 心跳间隔（秒）。对账侧据此判断原 runner 是否还活着。
     HEARTBEAT_INTERVAL_SECONDS = 30
@@ -782,6 +856,13 @@ class Engine:
                 runtime.pending_goal_met = True
             return
         log.info("[planner] task %s 挂起 goal_met 兑现：活跃意图已结束", task.id)
+        if int(getattr(runtime, "llm_failures", 0) or 0) > 0:
+            self._finish_task(
+                task,
+                "LLM 不可用：" + (getattr(runtime, "llm_last_error", "") or "上游调用失败"),
+                done=False,
+            )
+            return
         self._finish_task(task, "目标已达成，活跃意图已结束", done=True)
 
     def _sleep_or_stop(self, runtime: TaskRuntime, seconds: float) -> bool:
@@ -852,7 +933,54 @@ class Engine:
             except Exception:  # noqa: BLE001
                 has_active = False
             if not has_active:
-                self._finish_task(task, "目标已全部达成，意图已执行完毕", done=True)
+                failures = int(getattr(runtime, "llm_failures", 0) or 0)
+                if failures > 0:
+                    self._finish_task(
+                        task,
+                        "LLM 不可用："
+                        + (getattr(runtime, "llm_last_error", "") or "上游调用失败"),
+                        done=False,
+                    )
+                    return
+                # 证据门槛：没有 goal，或 goal 全未 met 且没有已完成意图时，
+                # 不能声称“目标已全部达成”，否则无 goal 的空任务会被误判 done。
+                db = _db_of(self)
+                exp_id = int(getattr(store, "exp_id", 0) or 0)
+                goals_total = 0
+                goals_met = 0
+                try:
+                    goals_total = int(
+                        db.fetch_val(
+                            "SELECT COUNT(*) FROM exploration_nodes "
+                            "WHERE exploration_id=%s AND kind='goal'",
+                            (exp_id,),
+                        )
+                        or 0
+                    )
+                    goals_met = int(
+                        db.fetch_val(
+                            "SELECT COUNT(*) FROM exploration_nodes "
+                            "WHERE exploration_id=%s AND kind='goal' AND state='met'",
+                            (exp_id,),
+                        )
+                        or 0
+                    )
+                except Exception:  # noqa: BLE001
+                    goals_total = goals_met = 0
+                try:
+                    finished = int(store.count_finished_intents())
+                except Exception:  # noqa: BLE001
+                    finished = 0
+                if goals_total <= 0:
+                    self._finish_task(
+                        task, "任务未初始化：无目标、无已完成意图", done=False
+                    )
+                elif goals_met > 0 or finished > 0:
+                    self._finish_task(task, "目标已全部达成，意图已执行完毕", done=True)
+                else:
+                    self._finish_task(
+                        task, "任务未初始化：无目标、无已完成意图", done=False
+                    )
             return
 
         # 每轮 planner 开头 drain Task 累积的触发事件（done/finding/hint/...），
@@ -877,12 +1005,15 @@ class Engine:
         # ---- 调内核做一次规划
         try:
             decision = self._call_planner(task, store, triggers)
-        except KernelError as exc:
-            log.warning("[planner] task %s 内核失败: %s", task.id, exc)
+        except Exception as exc:  # noqa: BLE001 - LLM 失败按不可用处理，不能静默收尾
+            finished = self._report_llm_failure(task, runtime, exc)
+            if not finished:
+                # 立即重试，直到连续失败的阈值；避免空转到下一次心跳。
+                runtime.notify.set()
             return
-        except Exception as exc:  # noqa: BLE001
-            log.exception("[planner] task %s 规划异常: %s", task.id, exc)
-            return
+        # 成功一次即清零连续失败计数
+        runtime.llm_failures = 0
+        runtime.llm_last_error = ""
 
         if decision.goal_met:
             log.info("[planner] task %s 判定目标达成: %s", task.id, decision.reason)
@@ -1229,6 +1360,26 @@ class Engine:
         thread.start()
         log.info("[settle] 任务 %s 超时协调器已启动（%ss）", task_id, timeout_seconds)
 
+    def _report_llm_failure(self, task: Any, runtime: Any, exc: Any) -> bool:
+        """记录一次 LLM 调用失败；达到阈值（3 次）后把任务落 failed。
+
+        返回 True 表示任务已被收尾为 failed。
+        """
+        message = " ".join(str(exc or "").split())[:200] or type(exc).__name__
+        if runtime is not None:
+            try:
+                runtime.llm_failures = int(getattr(runtime, "llm_failures", 0) or 0) + 1
+                runtime.llm_last_error = message
+            except Exception:  # noqa: BLE001
+                pass
+        log.warning("[llm] task %s 调用失败: %s", getattr(task, "id", "?"), message)
+        self._emit_activity(task, "system", "text", "LLM 不可用：" + message)
+        failures = int(getattr(runtime, "llm_failures", 0) or 0) if runtime is not None else 1
+        if failures >= 3:
+            self._finish_task(task, "LLM 不可用：" + message, done=False)
+            return True
+        return False
+
     def _finish_task(self, task: Any, reason: str, done: bool) -> None:
         """把任务收尾为终态。"""
         try:
@@ -1388,14 +1539,19 @@ class Engine:
             result = self._call_worker(task, intent_id, name, payload)
         except KernelError as exc:
             log.warning("[worker %s] task %s 意图 #%d 内核失败: %s", name, task.id, intent_id, exc)
+            self._report_llm_failure(task, runtime, exc)
             self._transition(store, intent_id, STATE_RUNNING, STATE_BLOCKED, name)
             runtime.notify.set()
             return
         except Exception as exc:  # noqa: BLE001
             log.exception("[worker %s] task %s 意图 #%d 异常: %s", name, task.id, intent_id, exc)
+            self._report_llm_failure(task, runtime, exc)
             self._transition(store, intent_id, STATE_RUNNING, STATE_BLOCKED, name)
             runtime.notify.set()
             return
+        # worker 成功一次也清零连续失败计数
+        runtime.llm_failures = 0
+        runtime.llm_last_error = ""
 
         # ---- 控制动作优先(暂停/取消)
         action = self._take_work_action(intent_id)
@@ -3445,11 +3601,14 @@ def _extract_json_object(text: str) -> dict[str, Any] | None:
     return payload if isinstance(payload, dict) else None
 
 def _split_goals(
-    engine: Engine, task: Any, description: str, goal: str
+    engine: Engine, task: Any, description: str, goal: str, *, strict: bool = False
 ) -> tuple[list[dict[str, Any]], bool]:
     """用内核把任务目标拆成若干条。失败退化为"把目标原文当一条"。
 
-    对应 Go 的 ``createGoals``。**永不抛异常**。返回 ``(goals, written_by_tool)``:
+    ``strict=True`` 时不再吞掉 LLM 失败（供启动前补目标使用），
+    失败直接抛异常，让调用方落 failed + LLM 不可用。
+
+    对应 Go 的 ``createGoals``。返回 ``(goals, written_by_tool)``:
 
     - ``written_by_tool=True``:模型走了 ``set_goals`` 工具,目标**已由工具落库**
       (与 ARTEX 一致),``launch_task`` 不要再写一遍;
@@ -3458,6 +3617,8 @@ def _split_goals(
     fallback = [{"text": (goal or description or "完成本任务").strip(), "vuln_class": ""}]
     profile = _llm_config(engine.manager, task)
     if profile is None or not profile.api_key:
+        if strict:
+            raise RuntimeError("没有可用的 LLM 配置")
         return fallback, False
 
     tools: Any = None
@@ -3501,15 +3662,29 @@ def _split_goals(
                 result = run_once(request)
         else:
             result = run_once(request)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        if strict:
+            raise
+        log.warning("[launch] task %s 目标拆解失败: %s", getattr(task, "id", "?"), exc)
         return fallback, False
 
     if tools is not None and tools.goals:
         # 工具已经直接落库(ARTEX set_goals 语义)；返回 specs 仅供调用方播报活动。
         return list(tools.goals)[:4], True
 
+    reason = str(getattr(result, "reason", "") or "")
+    error = str(getattr(result, "error", "") or "")
+    if error or reason in ("error", "cancelled"):
+        message = error or ("LLM 调用失败（%s）" % (reason or "unknown"))
+        if strict:
+            raise RuntimeError(message)
+        log.warning("[launch] task %s 目标拆解失败: %s", getattr(task, "id", "?"), message)
+        return fallback, False
+
     payload = _extract_json_object(result.text or "")
     if payload is None:
+        if strict:
+            raise RuntimeError("LLM 未返回可解析的目标（空响应或非 JSON）")
         return fallback, False
     items = payload.get("goals")
     if not isinstance(items, list):

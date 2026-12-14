@@ -41,7 +41,7 @@ def _action(session: Any, tid: int) -> str:
     if task is None:
         return _error("任务不存在: #%d" % tid)
     status = str(getattr(task, "status", "") or "")
-    if status in ("done", "failed", "stopped"):
+    if status in ("done", "stopped"):
         return _error("任务 #%d 已是终态 %s，不能 resume" % (tid, status))
 
     rt = getattr(session, "rt", None)
@@ -49,6 +49,15 @@ def _action(session: Any, tid: int) -> str:
     engine = getattr(rt, "engine", None)
     if engine is None or not callable(getattr(engine, "run", None)):
         return _error("运行引擎未启动，无法 resume")
+
+    # failed（例如 LLM 不可用）允许修复配置后重跑：先丢掉已停止的 runtime，
+    # 否则已经 set 的 stop 事件会让新循环立刻退出。
+    if status == "failed":
+        try:
+            if callable(getattr(engine, "started", None)) and engine.started(str(tid)):
+                engine.stop_task(str(tid), drain=0.2)
+        except Exception:  # noqa: BLE001 - 丢弃旧 runtime 失败也要继续尝试启动
+            pass
 
     # 孤儿任务可能已经过了 deadline；恢复时给一个完整的新预算窗口。
     deadline = getattr(task, "deadline_at", None)
@@ -117,6 +126,11 @@ def _action(session: Any, tid: int) -> str:
 
     if started:
         return "已恢复任务 #%d，status=running" % tid
+    row = db.get_task(tid)
+    if row is not None and str(getattr(row, "status", "") or "") == "failed":
+        return _error(
+            "任务 #%d 启动失败（LLM 不可用，已落 failed）；修复配置后再 resume" % tid
+        )
     if callable(getattr(engine, "started", None)) and engine.started(str(tid)):
         resume_fn = getattr(engine, "resume", None)
         if callable(resume_fn):
@@ -126,7 +140,6 @@ def _action(session: Any, tid: int) -> str:
                 pass
         return "已恢复任务 #%d，status=running" % tid
 
-    row = db.get_task(tid)
     if row is not None and bool(getattr(row, "queued", False)):
         return "任务 #%d 当前已排队，等待并发空位后自动运行" % tid
     # 没启动成功（没有可用 LLM / 被准入拒绝）：退回 paused，避免假 running。

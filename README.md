@@ -25,11 +25,18 @@
 | PostgreSQL | **15+** | 任务、记忆、报告全部落库；**没有数据库无法启动** |
 
 > Python 版本低于 3.12、或 PostgreSQL 版本低于 15，安装步骤会失败。
+>
+> 仓库放在 **exFAT / 网络盘**（不记录文件所有权的文件系统）时，git 会报
+> `dubious ownership`，之后任何 git 命令都被拒。一次性放行：
+>
+> ```powershell
+> git config --global --add safe.directory <仓库绝对路径>
+> ```
 
 ### 1. 克隆仓库
 
 ```powershell
-git clone <your-fork-url> rnet
+git clone https://github.com/JiGuzhai/RNET.git rnet
 cd rnet
 ```
 
@@ -58,6 +65,11 @@ pip install -r requirements.txt
 copy config.example.json config.json     # Linux/macOS: cp
 ```
 
+> `config.json` 必须是 **UTF-8 无 BOM**。Windows PowerShell 5.1 的
+> `Set-Content -Encoding utf8` / `Out-File` 默认会写 BOM，rnet 会把它当成空配置
+> 并报「未提供 database」。用 PowerShell 7 的 `-Encoding utf8NoBOM`、或记事本
+> 「另存为 → UTF-8（无 BOM）」、或直接用编辑器手写都可以。
+
 **方式 A：连接已有的 PostgreSQL 实例**（最常见）。填 `database.dsn`，密码示例：
 
 ```json
@@ -71,8 +83,8 @@ copy config.example.json config.json     # Linux/macOS: cp
 > 示例文件里的 `postgres://postgres@127.0.0.1:5432/rnet` **不带密码**，只适用于
 > `pg_hba.conf` 配了 `trust`（本地免密）的库。共享实例或生产库必须写密码。
 
-**方式 B：本机安装 PostgreSQL，由 rnet 代管启动**。把安装目录的 `bin` 与数据
-目录填进 `config.json`，连接失败时 rnet 会自动拉起实例并建库：
+**方式 B：本机安装 PostgreSQL，由 rnet 代管启动**。把 **`postgres.exe` 的完整
+路径**与数据目录填进 `config.json`，连接失败时 rnet 会自动拉起实例并建库：
 
 ```json
 {
@@ -80,12 +92,19 @@ copy config.example.json config.json     # Linux/macOS: cp
     "dsn": "postgres://postgres:你的密码@127.0.0.1:5433/rnet"
   },
   "postgres": {
-    "bin": "C:\\Program Files\\PostgreSQL\\15\\bin",
+    "bin": "C:\\Program Files\\PostgreSQL\\15\\bin\\postgres.exe",
     "data_dir": "C:\\Program Files\\PostgreSQL\\15\\data",
     "port": 5433
   }
 }
 ```
+
+> `postgres.bin` 要填到 **`postgres.exe` 文件**，不是 `bin` 目录。
+>
+> - 正确：`C:\Program Files\PostgreSQL\15\bin\postgres.exe`
+> - 错误：`C:\Program Files\PostgreSQL\15\bin`（目录）
+>
+> 填目录时 rnet 不会自动拉起实例（会静默跳过），表现为连不上库。
 
 ### 4. 初始化（探测数据库 + 建库 + 配 LLM）
 
@@ -104,6 +123,14 @@ copy config.example.json config.json     # Linux/macOS: cp
 .\.venv\Scripts\python.exe weap\install.py install --only httpx,ffuf,nmap --dry-run   # 只看下载地址/体积
 .\.venv\Scripts\python.exe weap\install.py install --only httpx,ffuf,nmap
 .\.venv\Scripts\python.exe weap\install.py doctor
+```
+
+Linux/macOS：
+
+```bash
+.venv/bin/python weap/install.py --help
+.venv/bin/python weap/install.py install --only httpx,ffuf,nmap
+.venv/bin/python weap/install.py doctor
 ```
 
 不安装武器只有 Bash/curl 等基础能力，`weap list` 会显示 `missing`。体积参考
@@ -158,6 +185,23 @@ rnet> report <task_id>
 ```
 
 > `scope add` 的 `<kind>` 取 `company / root_domain / subdomain / ip / cidr / icp / keyword`。
+>
+> `new` **只创建任务，不会立即开始跑**；需要 `scope add` 再 `resume` 才会启动。
+
+## 全新克隆后的第一件事
+
+干净机器上装完依赖后，**先做这两步再建任务**：
+
+```powershell
+.\.venv\Scripts\python.exe pytex.py doctor
+.\.venv\Scripts\python.exe weap\install.py doctor
+```
+
+- `pytex.py doctor`：确认 schema 完整（期望 `56/56`；有 `postgres` 段且端口一致时
+  会自动建库并应用迁移）；
+- `weap/install.py doctor`：校准武器状态。全新克隆的 `weap/bin` 是空的，启动横幅
+  里的武器数量可能来自库内种子、并不代表文件存在；doctor 会把缺失的标成 `BROKEN`，
+  再按第 5 步 `install --only ...` 安装。
 
 ## 命令速查
 

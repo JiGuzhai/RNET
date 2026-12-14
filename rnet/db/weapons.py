@@ -130,6 +130,19 @@ ON CONFLICT (from_id, to_id, rel) DO UPDATE SET note=EXCLUDED.note
     )
 
 
+def _mark_weapon_missing(self: DB, name: str) -> None:
+    """专用降级：文件不存在是客观状态，不走 installed->missing 状态机。
+
+    只改 state，不碰 enabled；文件恢复后仍由 weap doctor 重新 verified。
+    """
+    changed = self.exec(
+        "UPDATE weapon_nodes SET state='missing', updated_at=now() WHERE name=%s",
+        (name,),
+    )
+    if not changed:
+        raise WeaponStateError("unknown weapon: %s" % name)
+
+
 def _set_weapon_state(
     self: DB,
     name: str,
@@ -265,6 +278,7 @@ DB.get_weapon_node = _get_weapon_node  # type: ignore[attr-defined]
 DB.list_weapon_edges = _list_weapon_edges  # type: ignore[attr-defined]
 DB.add_weapon_edge = _add_weapon_edge  # type: ignore[attr-defined]
 DB.set_weapon_state = _set_weapon_state  # type: ignore[attr-defined]
+DB.mark_weapon_missing = _mark_weapon_missing  # type: ignore[attr-defined]
 DB.enable_weapon = _enable_weapon  # type: ignore[attr-defined]
 DB.disable_weapon = _disable_weapon  # type: ignore[attr-defined]
 DB.set_weapon_enabled = _set_weapon_enabled  # type: ignore[attr-defined]
