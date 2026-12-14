@@ -1,7 +1,17 @@
 @echo off
 setlocal EnableExtensions
 chcp 65001 >nul
-cd /d "%~dp0"
+rem 脚本在 packaging\windows\ 下，向上找含 pytex.py 的目录作为项目根
+set "ROOT="
+if exist "%~dp0pytex.py" set "ROOT=%~dp0"
+if not defined ROOT if exist "%~dp0..\pytex.py" set "ROOT=%~dp0.."
+if not defined ROOT if exist "%~dp0..\..\pytex.py" set "ROOT=%~dp0..\.."
+if not defined ROOT (
+  echo [错误] 找不到项目文件 pytex.py。
+  echo 请把整个 ZIP 解压后，运行 packaging\windows\install.bat。
+  goto :fail
+)
+cd /d "%ROOT%"
 title RNET 安装
 
 echo ============================================

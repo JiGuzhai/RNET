@@ -53,8 +53,7 @@ try {
 
     # 3) 校验禁止目录/文件
     $forbidden = Get-ChildItem -LiteralPath $pkgRoot -Recurse -Force | Where-Object {
-        $_.Name -in @(".git", ".venv", "data", "__pycache__", "config.json", "install.log")
-            -or $_.FullName -like "*\weap\bin\*"
+        ($_.Name -in @(".git", ".venv", "data", "__pycache__", "config.json", "install.log")) -or ($_.FullName -like "*\weap\bin\*")
     }
     if ($forbidden) {
         throw ("压缩包包含禁止内容: " + ($forbidden.FullName -join ", "))
