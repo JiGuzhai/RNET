@@ -53,7 +53,7 @@ def build(repo: Path, dist: Path, version: str) -> int:
     with tempfile.TemporaryDirectory(prefix="rnet-zip-") as tmp:
         src = Path(tmp) / "src.zip"
         proc = subprocess.run(
-            ["git", "-C", str(repo), "archive", "--format=zip", "-o", str(src), "HEAD"],
+            [\n                "git", "-c", "core.autocrlf=false", "-c", "core.eol=lf",\n                "-C", str(repo), "archive", "--format=zip", "-o", str(src), "HEAD",\n            ],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
         if proc.returncode != 0:
