@@ -98,6 +98,12 @@ class LLMConfig:
     max_tokens_field: str = ""
     max_tokens: int = 0
 
+    def __post_init__(self) -> None:
+        from rnet.build_profile import LOCKED_BUILD, enforce_base_url
+
+        if LOCKED_BUILD:
+            enforce_base_url(self.resolved_base())
+
     def resolved_base(self) -> str:
         """补齐默认 base_url 并去掉尾部斜杠。"""
         base = (self.base_url or "").strip().rstrip("/")

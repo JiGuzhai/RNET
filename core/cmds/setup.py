@@ -105,6 +105,8 @@ def _profile(db: Any) -> Any:
 
 
 def _profile_items(db: Any) -> list[Item]:
+    from rnet.build_profile import LOCKED_BUILD
+
     profile = _profile(db)
     pid = int(getattr(profile, "id", 0) or 0)
     try:
@@ -113,6 +115,7 @@ def _profile_items(db: Any) -> list[Item]:
         profiles = []
     choices = tuple(str(int(getattr(p, "id", 0) or 0)) for p in profiles)
     active_label = ("#%d %s" % (pid, getattr(profile, "name", ""))) if pid else "(未配置)"
+    fixed_hint = "官方服务，不可修改" if LOCKED_BUILD else ""
     return [
         Item(
             key="llm.active_profile",
@@ -123,13 +126,17 @@ def _profile_items(db: Any) -> list[Item]:
             hint="当前: " + active_label,
         ),
         Item("llm.provider", "provider", "text",
-             value=str(getattr(profile, "name", "") or ""), profile_field="name"),
+             value=str(getattr(profile, "name", "") or ""), profile_field="name",
+             readonly=LOCKED_BUILD, hint=fixed_hint),
         Item("llm.format", "format", "text",
-             value=str(getattr(profile, "format", "") or ""), profile_field="format"),
+             value=str(getattr(profile, "format", "") or ""), profile_field="format",
+             readonly=LOCKED_BUILD, hint=fixed_hint),
         Item("llm.base_url", "base_url", "text",
-             value=str(getattr(profile, "base_url", "") or ""), profile_field="base_url"),
+             value=str(getattr(profile, "base_url", "") or ""), profile_field="base_url",
+             readonly=LOCKED_BUILD, hint=fixed_hint),
         Item("llm.model", "model", "text",
-             value=str(getattr(profile, "model", "") or ""), profile_field="model"),
+             value=str(getattr(profile, "model", "") or ""), profile_field="model",
+             readonly=LOCKED_BUILD, hint=fixed_hint),
         Item("llm.api_key", "api_key", "text",
              value=str(getattr(profile, "api_key", "") or ""), secret=True,
              profile_field="api_key"),
@@ -386,6 +393,20 @@ def _save(session: Any, categories: list[Category], dirty: set[str]) -> str:
     if errors:
         return "保存被拒绝：" + "；".join(errors[:3])
     db = session.db
+    from rnet.build_profile import LOCKED_BUILD, RELAY_BASE_URL, is_official
+
+    if LOCKED_BUILD:
+        for category in categories:
+            for item in category.items:
+                if item.key == "llm.active_profile" and item.key in dirty:
+                    try:
+                        target_pid = int(str(item.value))
+                    except (TypeError, ValueError):
+                        target_pid = 0
+                    if target_pid > 0:
+                        target = db.profile_by_id(target_pid)
+                        if target is None or not is_official(getattr(target, "base_url", "")):
+                            return "保存被拒绝：分发版仅允许官方端点 %s" % RELAY_BASE_URL
     saved = 0
     for category in categories:
         for item in category.items:
@@ -492,7 +513,13 @@ def run_setup(session: Any, *, read_key: Any = None, out: Any = None) -> str:
             elif key == "enter":
                 item = current.items[selected]
                 if item.readonly:
-                    message = "只读项，不可编辑"
+                    from rnet.build_profile import LOCKED_BUILD
+
+                    message = (
+                        "此版本固定为官方服务，不能修改"
+                        if LOCKED_BUILD and item.key.startswith("llm.")
+                        else "只读项，不可编辑"
+                    )
                 else:
                     _edit(item, key_reader, stream)
                     if str(item.value) == str(original.get(item.key, "")):

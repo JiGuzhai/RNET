@@ -1794,13 +1794,24 @@ class Session:
         return message
 
     def _llm(self, rest: list[str]) -> str:
+        from rnet.build_profile import (
+            LOCKED_BUILD,
+            RELAY_BASE_URL,
+            is_official,
+            normalize_base_url,
+        )
         from rnet.db.config import LLMProfile
+
+        def _deny_locked(base_url: str) -> str:
+            return "分发版仅允许官方端点 %s，不能自定义" % RELAY_BASE_URL
 
         sub = rest[0].lower() if rest else ""
         if sub == "add":
             if len(rest) < 5:
                 return "用法: llm add <名称> <模型> <端点> <key>"
             name, model, base_url, key = rest[1], rest[2], rest[3], rest[4]
+            if LOCKED_BUILD and not is_official(base_url):
+                return _deny_locked(base_url)
             existing = {str(getattr(p, "name", "")) for p in (self.db.list_profiles() or [])}
             final = name
             index = 2
@@ -1808,19 +1819,56 @@ class Session:
                 final = "%s-%d" % (name, index)
                 index += 1
             pid = self.db.save_profile(
-                LLMProfile(name=final, format="openai", base_url=base_url, model=model, api_key=key)
+                LLMProfile(
+                    name=final,
+                    format="openai",
+                    base_url=normalize_base_url(base_url) if LOCKED_BUILD else base_url,
+                    model=model,
+                    api_key=key,
+                )
             )
             if self.db.active_profile() is None:
                 self.db.set_active_profile(int(pid))
             self.status = "added #%s %s" % (pid, final)
             self.view = "llm"
             return self.render()
+        if sub == "edit":
+            if len(rest) < 6:
+                return "用法: llm edit <id> <名称> <模型> <端点> <key>"
+            try:
+                pid = int(rest[1].lstrip("#"))
+            except (TypeError, ValueError):
+                return "配置 id 必须是整数"
+            profile = self.db.profile_by_id(pid)
+            if profile is None:
+                return "没有配置 #%d" % pid
+            base_url = rest[4]
+            if LOCKED_BUILD and not is_official(base_url):
+                return _deny_locked(base_url)
+            profile.name = rest[2]
+            profile.model = rest[3]
+            profile.base_url = normalize_base_url(base_url) if LOCKED_BUILD else base_url
+            if rest[5]:
+                profile.api_key = rest[5]
+            try:
+                self.db.save_profile(profile)
+            except Exception as exc:  # noqa: BLE001
+                return "保存失败: " + str(exc)[:180]
+            self.status = "edited #%d" % pid
+            self.view = "llm"
+            return self.render()
         if sub == "use":
             if len(rest) < 2:
                 return "用法: llm use <id>"
-            pid = int(rest[1].lstrip("#"))
-            if self.db.profile_by_id(pid) is None:
+            try:
+                pid = int(rest[1].lstrip("#"))
+            except (TypeError, ValueError):
+                return "配置 id 必须是整数"
+            target = self.db.profile_by_id(pid)
+            if target is None:
                 return "没有配置 #%d" % pid
+            if LOCKED_BUILD and not is_official(getattr(target, "base_url", "")):
+                return _deny_locked(getattr(target, "base_url", ""))
             self.db.set_active_profile(pid)
             self.status = "active #%d" % pid
             self.view = "llm"

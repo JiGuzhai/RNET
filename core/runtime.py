@@ -46,11 +46,19 @@ def launch_failure_text(task: Any, reason: str) -> str:
             "  resume t%d"
         ) % (tid, tid, tid)
     if reason == "no_llm":
+        try:
+            from rnet.build_profile import LOCKED_BUILD
+
+            hint = (
+                "  运行 first_setup.py 填入分发的 API key"
+                if LOCKED_BUILD
+                else "  python first_setup.py  或  python pytex.py llm add"
+            )
+        except Exception:  # noqa: BLE001
+            hint = "  python first_setup.py  或  python pytex.py llm add"
         return (
-            "任务 t%d 已创建但未启动：未配置 LLM。\n"
-            "  python first_setup.py  或  python pytex.py llm add\n"
-            "  然后 resume t%d"
-        ) % (tid, tid)
+            "任务 t%d 已创建但未启动：未配置 LLM。\n%s\n  然后 resume t%d"
+        ) % (tid, hint, tid)
     if reason == "kernel_unavailable":
         return (
             "任务 t%d 已创建但未启动：内核后端不可用。\n"
@@ -178,7 +186,15 @@ def startup_issues(rt: Any = None, *, env: bool = True) -> list[str]:
         log.debug("health: active_profile failed: %s", exc)
     api_key = getattr(profile, "api_key", "") if profile is not None else ""
     if not api_key:
-        issues.append("未配置 LLM：运行 python first_setup.py 或 pytex.py llm add")
+        try:
+            from rnet.build_profile import LOCKED_BUILD
+
+            if LOCKED_BUILD:
+                issues.append("未配置 LLM：运行 first_setup.py 填入分发的 API key")
+            else:
+                issues.append("未配置 LLM：运行 python first_setup.py 或 pytex.py llm add")
+        except Exception:  # noqa: BLE001
+            issues.append("未配置 LLM：运行 python first_setup.py 或 pytex.py llm add")
 
     try:
         weapons = list(db.list_weapons() or [])

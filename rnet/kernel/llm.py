@@ -950,6 +950,10 @@ class LLMClient:
                 or DEFAULT_BASE_URL[self.format]
             )
         self.base_url = base
+        from rnet.build_profile import LOCKED_BUILD, enforce_base_url
+
+        if LOCKED_BUILD:
+            enforce_base_url(base)
         self.proxy = str(proxy or "").strip()
         try:
             parsed_timeout = float(timeout)

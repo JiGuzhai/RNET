@@ -327,6 +327,50 @@ def setup_llm(dsn: str) -> None:
         db.close()
 
 
+def setup_llm_locked(dsn: str) -> None:
+    """分发版：只问分发的 API key，端点/模型固定。"""
+    from rnet.build_profile import DEFAULT_MODEL, RELAY_BASE_URL
+
+    banner("2/4  LLM 配置（官方中转）")
+    from rnet.db import open_db
+
+    db = open_db(dsn)
+    try:
+        print("  本版本固定使用官方中转，不需要填端点或模型。")
+        key = ask("粘贴我们给你的 API key（rnet_ 开头）：", "", secret=True).strip()
+        if not key:
+            print("  没有 key，跳过 LLM 配置。之后可重跑 python first_setup.py。")
+            return
+        if not key.startswith("rnet_"):
+            print("  key 格式不对：应以 rnet_ 开头。")
+            return
+        from rnet.db.config import LLMProfile
+
+        active = db.active_profile()
+        if active is not None:
+            profile = db.profile_by_id(int(active.id)) or active
+            profile.format = "openai"
+            profile.base_url = RELAY_BASE_URL
+            profile.model = DEFAULT_MODEL
+            profile.api_key = key
+            db.save_profile(profile)
+            db.set_active_profile(int(profile.id))
+            pid = int(profile.id)
+        else:
+            name = _unique_profile_name(db, "官方中转")
+            pid = int(db.save_profile(LLMProfile(
+                name=name,
+                format="openai",
+                base_url=RELAY_BASE_URL,
+                model=DEFAULT_MODEL,
+                api_key=key,
+            )))
+            db.set_active_profile(pid)
+        print("  已配置，可以开始使用（配置 #%d，模型 %s）" % (pid, DEFAULT_MODEL))
+    finally:
+        db.close()
+
+
 def _pick_model(fmt: str, base_url: str, key: str) -> str:
     """向端点的 /models 拉可用模型让用户选；拉不到就手动输。
 
@@ -432,10 +476,44 @@ def finish() -> None:
 
 
 def main() -> int:
+    from rnet.build_profile import LOCKED_BUILD
+
+    args = list(sys.argv[1:])
+    if LOCKED_BUILD and "--advanced" in args:
+        print("分发版不支持 --advanced：端点、模型与数据库结构已固定。")
+        return 1
+
     print()
     print("=" * 60)
-    print("  pytex 首次配置")
+    print("  pytex 首次配置" + ("（分发版）" if LOCKED_BUILD else ""))
     print("=" * 60)
+
+    if LOCKED_BUILD:
+        dsn = ""
+        for name in ("RNET_PG_DSN", "ARTEX_PG_DSN"):
+            value = os.environ.get(name, "").strip()
+            if value:
+                dsn = value
+                break
+        if not dsn:
+            try:
+                from core.config import resolve_dsn
+
+                dsn, _source = resolve_dsn()
+            except Exception:  # noqa: BLE001
+                dsn = ""
+        if dsn:
+            ok, detail = _probe(dsn)
+            if ok:
+                print("  使用现有数据库配置。")
+                setup_llm_locked(dsn)
+                finish()
+                return 0
+            print("  现有数据库连不上: " + detail)
+        dsn = setup_database()
+        setup_llm_locked(dsn)
+        finish()
+        return 0
 
     # 已在环境变量里给了 DSN 就直接用
     env_dsn = os.environ.get("ARTEX_PG_DSN", "").strip()
