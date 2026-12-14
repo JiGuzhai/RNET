@@ -1,0 +1,19 @@
+RNET Windows 安装说明（5 步）
+
+1. 安装 Python 3.12 或更高版本（安装时勾选 "Add python.exe to PATH"）。
+   下载：https://www.python.org/downloads/windows/
+
+2. 双击 install.bat。它会创建 .venv、安装 requirements.txt 里的依赖（官方 PyPI）。
+   如果失败，窗口会停住并显示错误，按提示处理后重试。
+
+3. 用记事本编辑 config.json，把 database.dsn 改成你的 PostgreSQL 连接串，例如：
+   postgres://postgres:你的密码@127.0.0.1:5432/rnet
+   保存时选择 UTF-8（无 BOM）。没有 PostgreSQL 请先安装 15+。
+
+4. 双击 rnet.bat 进入控制台，运行 first_setup 配置 LLM（模型、端点、API key）；
+   或运行 .venv\Scripts\python.exe first_setup.py。
+   数据库无需手动创建：首次连接会自动建库并迁移。
+
+5. 自检并开始：在 rnet.bat 控制台里运行 doctor（期望 56 expected / 56 present），
+   然后 new "<目标>" -> scope add <任务> <类型> <值> -> resume <任务>。
+   详细说明见 RNET使用手册.docx；仅限已获书面授权的目标。
