@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import os
 import signal
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -66,6 +68,7 @@ USAGE = """用法:
   python pytex.py                    进控制台（全屏；stdin 不是终端时自动行式）
   python pytex.py --plain            行式控制台
   python pytex.py run "<目标>"        建任务并盯到结束
+  python pytex.py resume <id>        恢复任务并前台跟随（--no-follow 只启动）
   python pytex.py doctor             诊断库结构（表/列/迁移），不启动代理引擎
   python pytex.py <命令> [参数]       直接跑一条 console 命令，例如 findings / tasks / dash
 """
@@ -89,7 +92,7 @@ def _install_break_handler() -> None:
         pass
 
 
-def _enter_runtime():
+def _enter_runtime(*, with_proxy: bool = True):
     """建 Runtime；启动失败打印一行并退出 1（不打印任何启动步骤）。"""
     from core.runtime import Runtime, StartupError, health_lines
     from core.screen import Startup
@@ -98,7 +101,7 @@ def _enter_runtime():
     if hint:
         print(hint, file=sys.stderr)
     starter = Startup(tty=False)
-    rt = Runtime(with_proxy=True, auto_start_pg=True)
+    rt = Runtime(with_proxy=with_proxy, auto_start_pg=True)
     try:
         rt.__enter__()
     except StartupError as exc:
@@ -177,6 +180,240 @@ def _run_goal(goal: str) -> int:
         rt.__exit__(None, None, None)
 
 
+def _runner_log_path(task_id: int) -> Path:
+    path = HERE / "data" / "logs"
+    path.mkdir(parents=True, exist_ok=True)
+    return path / ("runner-%d.log" % int(task_id))
+
+
+def _latest_runner_pid(db, task_id: int) -> int:
+    """从最近一条 heartbeat activity 取 runner pid；没有返回 0。"""
+    try:
+        row = db.fetch_one("SELECT exploration_id FROM tasks WHERE id=%s", (int(task_id),))
+        if row is None:
+            return 0
+        hb = db.fetch_one(
+            "SELECT COALESCE(summary,'') FROM activity "
+            "WHERE exploration_id=%s AND kind='heartbeat' ORDER BY id DESC LIMIT 1",
+            (int(row[0]),),
+        )
+        if hb is None:
+            return 0
+        text = str(hb[0] or "")
+        marker = "runner pid="
+        pos = text.find(marker)
+        if pos < 0:
+            return 0
+        return int(text[pos + len(marker):].split()[0])
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _spawn_runner(task_id: int, *, takeover: bool = False) -> tuple[int, Path]:
+    """启动 detached runner 子进程，返回 (pid, 日志路径)。"""
+    log_path = _runner_log_path(task_id)
+    args = [sys.executable, str(HERE / "pytex.py"), "_runner", str(int(task_id))]
+    if takeover:
+        args.append("--takeover")
+    creationflags = 0
+    if os.name == "nt":
+        creationflags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
+            subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+        )
+    with open(log_path, "ab") as log:
+        proc = subprocess.Popen(
+            args,
+            cwd=str(HERE),
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=log,
+            creationflags=creationflags,
+            close_fds=True,
+            env=dict(os.environ),
+        )
+    return int(proc.pid), log_path
+
+
+def _detach_parent_runtime(rt, task_id: int) -> None:
+    """Ctrl-C 交给 detached runner 前，先停掉父进程的线程但不落终态。"""
+    engine = getattr(rt, "engine", None)
+    if engine is None:
+        return
+    try:
+        with engine._lock:
+            runtime = engine._runtimes.pop(str(task_id), None)
+    except Exception:  # noqa: BLE001
+        runtime = None
+    if runtime is None:
+        return
+    try:
+        runtime.stop.set()
+        runtime.cancel.set()
+        runtime.notify.set()
+        loop = getattr(runtime, "agent_loop", None)
+        if loop is not None:
+            loop.stop()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _runner_main(raw_args: list[str]) -> int:
+    """隐藏子命令：在独立进程里启动任务并阻塞到终态。"""
+    from core import config as core_config
+    from core import ids
+
+    task_id = 0
+    takeover = False
+    for item in raw_args:
+        if item == "--takeover":
+            takeover = True
+            continue
+        kind, value = ids.parse_ref(item)
+        if kind in ("", "tsk") and value > 0:
+            task_id = int(value)
+    if task_id <= 0:
+        print("_runner: 缺少 task id", file=sys.stderr)
+        return 2
+
+    from rnet.db.tasks import is_terminal
+
+    rt = _enter_runtime(with_proxy=False)
+    try:
+        row = rt.db.get_task(task_id)
+        if row is None:
+            print("_runner: 任务 t%d 不存在" % task_id, flush=True)
+            return 1
+        status = str(getattr(row, "status", "") or "")
+        if is_terminal(status):
+            print("_runner: 任务 t%d 已是终态 %s，退出" % (task_id, status), flush=True)
+            return 0
+        if not takeover:
+            pid = _latest_runner_pid(rt.db, task_id)
+            if pid and pid != os.getpid() and core_config.pid_alive(pid):
+                print(
+                    "_runner: 任务 t%d 已有 runner pid=%d，退出" % (task_id, pid),
+                    flush=True,
+                )
+                return 0
+        from console import Session
+
+        session = Session(rt, plain=True)
+        result = str(session.run("resume t%d" % task_id) or "")
+        print("_runner: " + result, flush=True)
+        row = rt.db.get_task(task_id)
+        status = str(getattr(row, "status", "") or "")
+        if "已恢复" not in result and status != "running":
+            return 1
+        while True:
+            row = rt.db.get_task(task_id)
+            status = str(getattr(row, "status", "") or "")
+            if is_terminal(status):
+                print("_runner: task t%d %s" % (task_id, status), flush=True)
+                return 0 if status == "done" else 1
+            time.sleep(1.0)
+    except KeyboardInterrupt:
+        print("_runner: 收到 Ctrl-C，退出", flush=True)
+        return 0
+    finally:
+        rt.__exit__(None, None, None)
+
+
+def _resume_cli(raw_args: list[str]) -> int:
+    """``resume <id>``：默认前台跟随；--no-follow 用 detached runner 后台跑。"""
+    from core import ids
+    from core import read
+
+    follow = True
+    task_id = 0
+    for item in raw_args:
+        if item in ("--no-follow", "-n"):
+            follow = False
+            continue
+        kind, value = ids.parse_ref(item)
+        if kind in ("", "tsk") and value > 0:
+            task_id = int(value)
+    if task_id <= 0:
+        print("用法: python pytex.py resume <id> [--no-follow]", file=sys.stderr)
+        return 2
+
+    from console import Session
+
+    rt = _enter_runtime()
+    try:
+        row = rt.db.get_task(task_id)
+        if row is None:
+            print("任务 t%d 不存在" % task_id, file=sys.stderr)
+            return 1
+        status = str(getattr(row, "status", "") or "")
+        if status in ("done", "stopped"):
+            print("任务 t%d 已是终态 %s，不能 resume" % (task_id, status), file=sys.stderr)
+            return 1
+
+        if not follow:
+            # 已有存活 runner 时不重复拉起
+            from core import config as core_config
+
+            pid = _latest_runner_pid(rt.db, task_id)
+            if pid and core_config.pid_alive(pid):
+                print(
+                    "任务 t%d 已在后台运行（runner pid=%d）" % (task_id, pid),
+                    flush=True,
+                )
+                return 0
+            pid, log_path = _spawn_runner(task_id)
+            print(
+                "任务 t%d 已在后台运行（runner pid=%d，日志 %s）"
+                % (task_id, pid, log_path),
+                flush=True,
+            )
+            return 0
+
+        session = Session(rt, plain=True)
+        print(session.header())
+        result = str(session.run("resume t%d" % task_id) or "")
+        print(result, flush=True)
+        row = rt.db.get_task(task_id)
+        status = str(getattr(row, "status", "") or "")
+        if "已恢复" not in result and status != "running":
+            return 1
+        task, _ok = rt.manager.task(str(task_id))
+        if task is None:
+            task = read.task(rt.db, task_id)
+        if task is None:
+            print("任务 t%d 无法加载，无法跟随" % task_id, file=sys.stderr)
+            return 1
+        print(
+            "task t%d 已恢复，开始跟随（Ctrl-C 只脱离，任务仍在运行）" % task_id,
+            flush=True,
+        )
+
+        def _printer(activity) -> None:
+            print(_activity_line(activity), flush=True)
+
+        try:
+            for _activity in rt.follow(task, printer=_printer):
+                pass
+        except KeyboardInterrupt:
+            _detach_parent_runtime(rt, task_id)
+            try:
+                pid, log_path = _spawn_runner(task_id, takeover=True)
+            except Exception as exc:  # noqa: BLE001
+                print("脱离失败，无法启动后台 runner: %s" % exc, file=sys.stderr)
+                return 1
+            print(
+                "\n已脱离，任务仍在后台运行（t%d，runner pid=%d，日志 %s）"
+                % (task_id, pid, log_path),
+                flush=True,
+            )
+            return 130
+        row = rt.db.get_task(task_id)
+        status = str(getattr(row, "status", "") or "-")
+        print("task t%d %s" % (task_id, status), flush=True)
+        return 0 if status == "done" else 1
+    finally:
+        rt.__exit__(None, None, None)
+
+
 def _run_command(line: str) -> int:
     """把子命令当成 console 的一条命令跑一次（行式）。"""
     from console import Session
@@ -228,6 +465,14 @@ def main(argv: list[str] | None = None) -> int:
             print('用法: python pytex.py run "<目标>"', file=sys.stderr)
             return 2
         return _run_goal(goal)
+
+    # 隐藏命令：detached runner（不进 help）
+    if head == "_runner":
+        return _runner_main(args[1:])
+
+    # resume <id>：默认前台跟随；--no-follow 用 detached runner 后台跑
+    if head == "resume":
+        return _resume_cli(args[1:])
 
     # 其余子命令：转成 console 的一条命令，行式跑一次
     return _run_command(" ".join(args))

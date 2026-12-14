@@ -106,15 +106,15 @@ copy config.example.json config.json     # Linux/macOS: cp
 >
 > 填目录时 rnet 不会自动拉起实例（会静默跳过），表现为连不上库。
 
-### 4. 初始化（探测数据库 + 建库 + 配 LLM）
+### 4. 初始化（配置 LLM；建库可选）
 
 ```powershell
 .\.venv\Scripts\python.exe first_setup.py
 ```
 
-向导会：探测/拉起 PostgreSQL → 按 DSN 建库（默认 `rnet`）→ 建 schema 并执行
-迁移 → 询问 LLM 名称/模型/端点/API key 并设为激活。已有 `config.json` 时可重复
-运行改配置。
+这一步主要是**配置 LLM**：询问名称/模型/端点/API key 并设为激活；已有
+`config.json` 时可重复运行改配置。建库不是必需——只要 `config.json` 里
+`postgres` 段与 DSN 端口一致，`pytex.py doctor` 会自动建库并执行迁移。
 
 ### 5. 安装武器（可选）
 
@@ -133,9 +133,11 @@ Linux/macOS：
 .venv/bin/python weap/install.py doctor
 ```
 
+> 尚未配置 LLM 时，`weap` 相关命令也会先打印 `[!] 未配置 LLM：…` 到 stderr ——
+> 这是启动体检的提示，不影响 `weap list` / `weap doctor` / `weap install` 正常使用。
+
 不安装武器只有 Bash/curl 等基础能力，`weap list` 会显示 `missing`。体积参考
 （Windows amd64；解压后）：
-
 | 工具 | 压缩包 | 解压后 | 说明 |
 | --- | --- | --- | --- |
 | httpx | 18.6 MB | 53.0 MB | GitHub Release ZIP |
@@ -165,15 +167,22 @@ migrations applied: 001_stopped_status, 002_direct_first_intent, 003_weapon_grap
 
 ### 7. 建任务并跑一轮
 
+推荐**一次性跑到底**（建任务并跟随到结束，最适合新用户）：
+
+```powershell
+.\.venv\Scripts\python.exe pytex.py run "对 https://example.com 做授权渗透测试"
+```
+
+分步控制也可以：
+
 ```powershell
 .\.venv\Scripts\python.exe pytex.py new "https://example.com"
 .\.venv\Scripts\python.exe pytex.py scope add <task_id> root_domain example.com
-.\.venv\Scripts\python.exe pytex.py resume <task_id>
-.\.venv\Scripts\python.exe pytex.py watch <task_id>
+.\.venv\Scripts\python.exe pytex.py resume <task_id>      # 非交互 CLI 下会跟随到终态；Ctrl-C 只脱离，不停止任务
 .\.venv\Scripts\python.exe pytex.py report <task_id>
 ```
 
-交互式终端（推荐）：
+交互式控制台（推荐；`resume` 与 `watch` 在同一窗口里）：
 
 ```powershell
 .\.venv\Scripts\python.exe pytex.py
@@ -195,6 +204,13 @@ rnet> report <task_id>
 ```powershell
 .\.venv\Scripts\python.exe pytex.py doctor
 .\.venv\Scripts\python.exe weap\install.py doctor
+```
+
+Linux/macOS：
+
+```bash
+.venv/bin/python pytex.py doctor
+.venv/bin/python weap/install.py doctor
 ```
 
 - `pytex.py doctor`：确认 schema 完整（期望 `56/56`；有 `postgres` 段且端口一致时
